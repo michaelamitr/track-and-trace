@@ -59,6 +59,61 @@ pnpm dev:shipment       # and/or dev:scan-ingestion, dev:tracking
 Do not run both modes at the same time: they use the same ports (3001–3003). Stop the service
 containers first with `docker compose stop shipment-service scan-ingestion-service tracking-service`.
 
+## Demo and simulator
+
+[`tools/scan-simulator`](tools/scan-simulator/src) is a command-line scanner and e-shop. It only
+uses the HTTP APIs (`POST /shipments`, `POST /scans`, `GET /tracking/...`), never a database or
+NATS. Start the system first (`docker compose up --build -d`, or development mode), then:
+
+```sh
+pnpm install
+pnpm demo                          # all scenarios, then checks the result in Tracking
+pnpm simulate <scenario> [options] # one scenario, e.g. pnpm simulate late
+pnpm simulate --help
+```
+
+Both write data to the running system. Every run uses its own `orderReference` prefix, so runs
+can be repeated.
+
+| Scenario | What it sends |
+|---|---|
+| `normal` | Registration, then `ACCEPTED`, `ARRIVED_AT_HUB`, `OUT_FOR_DELIVERY`, `DELIVERED` in order. |
+| `duplicate` | Like `normal`, but one scan is sent twice with the same `eventId` and content (AC-02). |
+| `out-of-order` | The same four scans, later ones first; their `occurredAt` stays chronological (AC-03). |
+| `late` | After `DELIVERED` and a pause, a hub scan whose `occurredAt` is before the delivery (R6). |
+| `many` | Several shipments (`--shipments`, default 3), their scans interleaved. |
+
+Options: `--shipments <n>`, `--delay <ms>` between sends (default 200), `--late-delay <ms>`
+(default 2000), `--max-attempts <n>`; `pnpm demo` also accepts `--many <n>` and `--timeout <s>`
+(default 60). Service URLs: `--shipment-url`, `--scan-ingestion-url`, `--tracking-url`, or
+`SHIPMENT_URL`, `SCAN_INGESTION_URL`, `TRACKING_URL` (defaults `http://127.0.0.1:3001`–`3003`).
+
+How the simulator behaves:
+
+- **eventId.** Every physical scan gets its `eventId` (a random UUID) once. A duplicate or a
+  retry sends the same request again.
+- **Retries.** A `500`, a `503` or a network error (including a 5-second timeout) is resent with
+  the same `eventId` after 250 ms, 500 ms, 1 s, ... (5 attempts by default, AC-07); the copies are
+  duplicates and count once. A registration is resent the same way, with the same `orderReference`.
+- **Times.** The `201` carries no registration time, so each shipment's scans are timed from the
+  simulator's clock right after the `201`, plus 2 seconds (a margin for a clock difference between
+  the host and the containers), a few seconds apart. A scan is sent only once its `occurredAt` is
+  at least 2 seconds in the past. This keeps `shipment.registered` first in the history and no
+  `occurredAt` in the future, and the demo still takes only seconds per scenario.
+
+`pnpm demo` waits for `GET /health/ready` of all three services, runs `normal`, `duplicate`,
+`out-of-order`, `late` and `many` (3 shipments), then polls Tracking until each shipment shows the
+expected result or the timeout passes. For each shipment it prints the status, last location,
+history (time, status, facility) and anomaly counts, and a ✓ or ✗ for each expectation:
+
+- status `DELIVERED`;
+- history entries: 5 (registration + 4 scans; the duplicate counts once), 6 for `late`;
+- 0 after-delivery anomalies (a ✗ here usually means the host and container clocks differ by
+  more than the 2-second margin).
+
+The exit code is 1 if any expectation fails, the timeout passes, or a registration or scan was
+not accepted.
+
 ## Tests
 
 ```sh

@@ -1,0 +1,15 @@
+{
+  "name": "@tt/scan-simulator",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "simulate": "tsx src/cli.ts simulate",
+    "demo": "tsx src/cli.ts demo",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "tsx": "^4.23.15"
+  }
+}

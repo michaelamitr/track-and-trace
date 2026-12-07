@@ -13,7 +13,9 @@
     "db:migrate:down": "pnpm --filter @tt/shipment-service db:migrate:down",
     "dev:shipment": "pnpm --filter @tt/shipment-service dev",
     "dev:scan-ingestion": "pnpm --filter @tt/scan-ingestion-service dev",
-    "dev:tracking": "pnpm --filter @tt/tracking-service dev"
+    "dev:tracking": "pnpm --filter @tt/tracking-service dev",
+    "simulate": "pnpm --silent --filter @tt/scan-simulator simulate",
+    "demo": "pnpm --silent --filter @tt/scan-simulator demo"
   },
   "keywords": [],
   "author": "",
