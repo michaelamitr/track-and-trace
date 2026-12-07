@@ -111,6 +111,25 @@ This log records how AI was used, where it was wrong, and how I verified its out
   or quarantined, no delivery is used up, and everything is processed once Postgres is back.
   Each of 19 deliberate breaks of the rules fails a test.
 
+### 9. A setup container ran from an unrelated service image
+
+- **What AI proposed:** when planning the Compose setup, the assistant left it to Claude Code to
+  choose which image the one-off `nats-setup` container uses, instead of presenting it to me as a
+  decision. Claude Code reused the Scan Ingestion image (it contains `@tt/messaging` and no
+  database credentials), and the assistant accepted that in review. It worked, but the stream and
+  consumers belong to all services, so tying their setup to one service was arbitrary and hard to
+  explain.
+- **How I noticed:** while the assistant explained images and containers, I asked why the setup of
+  the shared messaging code runs from one particular service and proposed a separate image.
+- **Fix:** `nats-setup` has its own image built from `packages/messaging`
+  ([ADR-0016](docs/adr/0016-compose-and-service-containers.md)). Caught before the first commit.
+- **Verification:** `docker compose config` is valid; the image contains only `@tt/messaging` and
+  `@tt/contracts`, no service code and no secrets; a run without network fails only on the missing
+  NATS.
+- **What changed in how I work:** prompts no longer leave architectural choices open ("choose and
+  explain"). Such choices are presented to me first, and Claude Code stops and asks when it finds
+  one.
+
 ## Decisions I made or explicitly approved
 
 - **Architecture decisions are recorded in `docs/adr/`** (see the index in [docs/adr/README.md](docs/adr/README.md)).

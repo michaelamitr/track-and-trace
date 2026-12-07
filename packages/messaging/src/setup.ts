@@ -5,6 +5,15 @@ import { ensureStream, isApiError, LOGISTICS_STREAM } from './stream.js'
 const SETUP_HINT = 'Run `pnpm nats:setup` first.'
 
 /**
+ * NATS works, but the stream or a consumer is missing or has an outdated
+ * config: waiting does not help, the setup step must run (ADR-0006, amendment
+ * 2026-12-04). Every other error of the checks means NATS is not usable yet.
+ */
+export class NatsSetupError extends Error {
+  override name = 'NatsSetupError'
+}
+
+/**
  * Creates or updates the stream and every durable consumer to the declared
  * config. Run by the setup step (`pnpm nats:setup`), not by services.
  */
@@ -15,13 +24,13 @@ export async function setupNats(jsm: JetStreamManager): Promise<void> {
   }
 }
 
-/** Read-only check for services at startup: throws if the stream is missing. */
+/** Read-only check for services at startup: throws a NatsSetupError if the stream is missing. */
 export async function verifyStream(jsm: JetStreamManager): Promise<void> {
   try {
     await jsm.streams.info(LOGISTICS_STREAM.name)
   } catch (err) {
     if (isApiError(err, JetStreamApiCodes.StreamNotFound)) {
-      throw new Error(`Stream ${LOGISTICS_STREAM.name} not found. ${SETUP_HINT}`, { cause: err })
+      throw new NatsSetupError(`Stream ${LOGISTICS_STREAM.name} not found. ${SETUP_HINT}`, { cause: err })
     }
     throw err
   }
@@ -31,7 +40,7 @@ export async function verifyStream(jsm: JetStreamManager): Promise<void> {
 const VERIFIED_SETTINGS = ['max_deliver', 'ack_wait'] as const
 
 /**
- * Read-only check for services at startup: throws if the durable consumer
+ * Read-only check for services at startup: throws a NatsSetupError if the durable consumer
  * (or the stream it belongs to) is missing, or if its max_deliver or ack_wait
  * differ from the declared config (an older setup).
  */
@@ -44,7 +53,7 @@ export async function verifyConsumer(jsm: JetStreamManager, name: ConsumerName):
       isApiError(err, JetStreamApiCodes.ConsumerNotFound) ||
       isApiError(err, JetStreamApiCodes.StreamNotFound)
     ) {
-      throw new Error(
+      throw new NatsSetupError(
         `Consumer ${name} on stream ${LOGISTICS_STREAM.name} not found. ${SETUP_HINT}`,
         { cause: err },
       )
@@ -55,7 +64,7 @@ export async function verifyConsumer(jsm: JetStreamManager, name: ConsumerName):
     (key) => `${key} is ${info.config[key]}, expected ${CONSUMERS[name][key]}`,
   )
   if (differences.length > 0) {
-    throw new Error(
+    throw new NatsSetupError(
       `Consumer ${name} on stream ${LOGISTICS_STREAM.name} has an outdated config (${differences.join(', ')}). ${SETUP_HINT}`,
     )
   }

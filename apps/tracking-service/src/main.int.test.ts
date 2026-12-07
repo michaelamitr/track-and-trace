@@ -48,8 +48,9 @@ function startService(env: Record<string, string>): TestProcess {
   return spawnService({ cwd: PACKAGE_DIR, env })
 }
 
+/** On a free port: HTTP listens before the NATS checks, and 3003 may be taken by a running service. */
 async function startServiceExpectingFailure(env: Record<string, string>) {
-  const service = startService(env)
+  const service = startService({ TRACKING_PORT: String(await freePort()), ...env })
   const { code } = await service.exited
   return { code, output: service.output() }
 }
@@ -63,13 +64,12 @@ async function freePort(): Promise<number> {
   return port
 }
 
-/** A running service that answers HTTP requests. */
-async function startReadyService() {
-  await setupNats(nats.jsm)
+/** Starts main.ts and waits until it answers HTTP (live), whatever NATS does. */
+async function startLiveService(natsUrl: string): Promise<TestProcess & { url: string }> {
   const port = await freePort()
   const service = startService({
     TRACKING_DATABASE_URL: db.serviceUrl,
-    NATS_URL: nats.url,
+    NATS_URL: natsUrl,
     TRACKING_PORT: String(port),
   })
   const url = `http://127.0.0.1:${port}`
@@ -78,6 +78,14 @@ async function startReadyService() {
     interval: 100,
   })
   return { ...service, url }
+}
+
+/** A running service that answers HTTP requests and consumes (HTTP starts before NATS is verified). */
+async function startReadyService() {
+  await setupNats(nats.jsm)
+  const service = await startLiveService(nats.url)
+  await vi.waitFor(() => expect(service.output()).toContain('NATS connected and verified'), { timeout: 15_000 })
+  return service
 }
 
 const quarantined = () => quarantinedEvents(db.pool)
@@ -107,15 +115,40 @@ describe('startup', () => {
     }
   })
 
-  it('fails fast when NATS is unreachable', async () => {
-    const { code, output } = await startServiceExpectingFailure({
-      TRACKING_DATABASE_URL: db.serviceUrl,
-      NATS_URL: 'nats://127.0.0.1:1',
-    })
+  it('a. starts while NATS is down: serves reads, is ready; once NATS is back it consumes', async () => {
+    await setupNats(nats.jsm)
+    await nats.stopServer()
+    let service: TestProcess & { url: string }
+    try {
+      service = await startLiveService(nats.url)
 
-    expect(code).toBe(1)
-    expect(output).toContain('startup failed')
-    expect(output).not.toContain(SERVICE_PASSWORD)
+      const ready = await fetch(`${service.url}/health/ready`)
+      expect(ready.status).toBe(200)
+      expect(await ready.json()).toEqual({ status: 'ready', checks: { database: 'ok', nats: 'failed' } })
+      expect((await fetch(`${service.url}/tracking/${SHIPMENT_ID}`)).status).toBe(404)
+      await vi.waitFor(() => expect(service.output()).toContain('"msg":"waiting for NATS"'))
+      expect(service.child.exitCode).toBeNull()
+    } finally {
+      await nats.startServer()
+    }
+
+    await vi.waitFor(() => expect(service.output()).toContain('NATS connected and verified'), { timeout: 15_000 })
+    const { seq } = await publishEvent(nats.js, registered('2026-10-28T08:00:00Z'))
+    await vi.waitFor(async () => expect((await consumerInfo()).ack_floor.stream_seq).toBe(seq), { timeout: 10_000 })
+    expect(await (await fetch(`${service.url}/tracking/${SHIPMENT_ID}`)).json()).toMatchObject({ status: 'REGISTERED' })
+    expect(service.output()).not.toContain(SERVICE_PASSWORD)
+  }, 60_000)
+
+  it('e. exits with 0 within the deadline on SIGTERM while it waits for NATS', async () => {
+    const service = await startLiveService('nats://127.0.0.1:1')
+    await vi.waitFor(() => expect(service.output()).toContain('waiting for NATS'))
+
+    const started = Date.now()
+    service.child.kill('SIGTERM')
+
+    expect(await service.exited).toEqual({ code: 0, signal: null })
+    expect(Date.now() - started).toBeLessThan(8_000)
+    expect(service.output()).toContain('shutdown complete')
   })
 
   it('fails fast when the stream is missing', async () => {

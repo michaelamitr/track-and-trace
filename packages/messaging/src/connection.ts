@@ -1,15 +1,48 @@
 import { connect, type ConnectionOptions, type NatsConnection } from '@nats-io/transport-node'
 
+export type NatsLogger = {
+  info(obj: object, msg?: string): void
+  warn(obj: object, msg?: string): void
+}
+
+export type ConnectNatsOptions = Omit<ConnectionOptions, 'servers'> & {
+  /**
+   * Logs every loss of the connection once (warn) and its return once (info),
+   * however long the outage lasts (ADR-0016).
+   */
+  log?: NatsLogger
+}
+
 /**
- * Connects to NATS. `options` are passed to the client; long-running services
- * should set `maxReconnectAttempts: -1`, because the client default (10
- * attempts) gives up for good after a short outage.
+ * Connects to NATS; rejects if the server cannot be reached now. The other
+ * `options` are passed to the client; long-running services should set
+ * `maxReconnectAttempts: -1`, because the client default (10 attempts) gives
+ * up for good after a short outage.
  */
-export function connectNats(
+export async function connectNats(
   url: string = process.env.NATS_URL ?? 'nats://localhost:4222',
-  options: Omit<ConnectionOptions, 'servers'> = {},
+  options: ConnectNatsOptions = {},
 ): Promise<NatsConnection> {
-  return connect({ ...options, servers: url })
+  const { log, ...clientOptions } = options
+  const nc = await connect({ ...clientOptions, servers: url })
+  if (log) void logConnectionChanges(nc, log)
+  return nc
+}
+
+/**
+ * The client reports one "disconnect" when the connection is lost and one
+ * "reconnect" when it is back; the attempts in between ("reconnecting") are
+ * not logged, so a long outage gives two lines.
+ */
+async function logConnectionChanges(nc: NatsConnection, log: NatsLogger): Promise<void> {
+  try {
+    for await (const status of nc.status()) {
+      if (status.type === 'disconnect') log.warn({ server: status.server }, 'NATS connection lost')
+      else if (status.type === 'reconnect') log.info({ server: status.server }, 'NATS connection restored')
+    }
+  } catch {
+    // The iterator ends with the connection; nothing to log.
+  }
 }
 
 export type CloseLogger = { warn(obj: object, msg?: string): void }

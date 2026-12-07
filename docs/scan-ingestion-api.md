@@ -5,8 +5,8 @@ The HTTP contract of the Scan Ingestion Service
 [ADR-0010](adr/0010-scan-ingestion-publishing.md). The events are described in
 [EVENTS.md](../EVENTS.md).
 
-Run it with `pnpm infra:up`, `pnpm nats:setup` and `pnpm dev:scan-ingestion` (default
-`http://127.0.0.1:3002`). The OpenAPI document and Swagger UI are served at `/docs` (JSON at
+Run it with `pnpm infra:up`, `pnpm nats:setup` and `pnpm dev:scan-ingestion`, or with the whole
+system in compose ([README](../README.md)) (default `http://127.0.0.1:3002`). The OpenAPI document and Swagger UI are served at `/docs` (JSON at
 `/docs/json`).
 
 ## POST /scans
@@ -100,7 +100,7 @@ The event is published without `Nats-Msg-Id`, so JetStream does not drop copies 
 |---|---|---|---|
 | `202` | | JetStream confirmed the publish. | |
 | `400` | `VALIDATION_ERROR` | Invalid body, including an unknown `type` and `occurredAt` more than 5 minutes in the future. | No; fix the scan, do not retry it unchanged. |
-| `503` | `DEPENDENCY_UNAVAILABLE` | NATS did not confirm the publish: not connected, or the publish timed out (NATS client default timeout). | Yes, with the same `eventId`. |
+| `503` | `DEPENDENCY_UNAVAILABLE` | NATS did not confirm the publish: not connected (also while the service still waits for NATS after its start), or the publish timed out (NATS client default timeout). | Yes, with the same `eventId`. |
 | `500` | `INTERNAL_ERROR` | Unexpected error. | Yes, with the same `eventId`. |
 
 The error body has the same shape as in the [Shipment API](shipment-api.md#error-body).
@@ -135,7 +135,7 @@ Copies differ only in `receivedAt`, so they are duplicates, not conflicts
 | Endpoint | `200` | `503` |
 |---|---|---|
 | `GET /health/live` | The process is running: `{ "status": "ok" }`. | |
-| `GET /health/ready` | NATS is connected: `{ "status": "ready", "checks": { "nats": "ok" } }`. | NATS is not connected: `"status": "not_ready"` and `"nats": "failed"`. |
+| `GET /health/ready` | JetStream answers for the stream `LOGISTICS_EVENTS` within a short time limit: `{ "status": "ready", "checks": { "nats": "ok" } }`. | NATS is not connected yet or any more, JetStream does not answer, or the stream is missing: `"status": "not_ready"` and `"nats": "failed"` ([ADR-0012](adr/0012-readiness-reflects-request-path.md), amendment 2026-12-04). |
 
 ## Configuration
 
@@ -145,8 +145,11 @@ Copies differ only in `receivedAt`, so they are duplicates, not conflicts
 | `HOST` | `127.0.0.1` | Shared with the other services. |
 | `NATS_URL` | `nats://localhost:4222` | Shared with the other services. |
 
-At startup the service fails fast if the configuration is invalid, NATS is unreachable or the
-stream is missing ("Run `pnpm nats:setup` first.").
+At startup the service fails fast if the configuration is invalid or the stream is missing
+("Run `pnpm nats:setup` first."). HTTP starts at once; if NATS is unreachable, the service waits for
+it without a limit and answers `POST /scans` with `503` until it is connected and the stream is
+verified ([ADR-0016](adr/0016-compose-and-service-containers.md)). A `SIGTERM` while waiting ends the
+service with code 0.
 
 ## Simplifications (MVP)
 

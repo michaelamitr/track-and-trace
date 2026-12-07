@@ -13,6 +13,77 @@ compose images. SQL on `tracking_db`:
 docker compose exec postgres psql -U postgres -d tracking_db
 ```
 
+## Containers
+
+The whole system runs with `docker compose up --build -d`
+([ADR-0016](docs/adr/0016-compose-and-service-containers.md)). The service containers are
+`shipment-service`, `scan-ingestion-service` and `tracking-service`; `nats-setup` (its own image,
+from `packages/messaging`), `shipment-migrate` and `tracking-migrate` (the service's image) run once
+and exit with code 0.
+
+```sh
+docker compose ps -a                          # state and health of every container
+docker compose logs -f tracking-service       # follow one service
+docker compose logs --since 10m shipment-service
+docker compose logs nats-setup shipment-migrate tracking-migrate
+```
+
+The logs are JSON lines with `service`; `docker compose logs --no-log-prefix tracking-service | jq`
+makes them readable.
+
+### Restarting a service
+
+```sh
+docker compose restart tracking-service
+```
+
+The service stops within 8 seconds (ADR-0015 rule 5) and starts again. A service also restarts by
+itself when it exits (`restart: unless-stopped`), for example when Postgres is unreachable at
+startup. Docker does **not** restart a container that is only `unhealthy`.
+
+After a code change: `docker compose up --build -d`. It runs `nats-setup` and the migrations again,
+which is safe: both only change what differs from the declared state.
+
+### A setup container failed
+
+The services wait for `nats-setup` and their migrate container to finish with code 0; if one
+fails, compose does not start them. Read its log (above), fix the cause (usually NATS or Postgres
+not healthy, or wrong passwords in `.env`) and run `docker compose up -d` again.
+
+### Startup messages
+
+| Log message | Meaning |
+|---|---|
+| `waiting for NATS` (info, about every 30 s) | NATS is unreachable or JetStream does not answer yet. The service stays up and keeps trying. |
+| `NATS connected and verified` | The stream (and consumer) are as declared; the service starts its NATS work. |
+| `startup failed` with "Run `pnpm nats:setup` first." | NATS works, but the stream or the consumer is missing or outdated. The process exits and Docker restarts it in a loop. Run `docker compose up -d nats-setup` (or `pnpm nats:setup` in development). |
+| `startup failed` with "Run pnpm db:migrate first." | A migration is pending. Run `docker compose up -d shipment-migrate` or `tracking-migrate`. |
+
+## NATS outage
+
+`docker compose stop nats` or a crash of NATS. While it lasts:
+
+| Service | During the outage | After NATS is back |
+|---|---|---|
+| Shipment | Ready (`"nats": "failed"` in `checks`). Registrations are accepted; their events wait in the outbox, the relay logs a warning per failed round. | The relay publishes the waiting events in order (`outbox relay recovered`). |
+| Scan Ingestion | Not ready (`503`). `POST /scans` answers `503` `DEPENDENCY_UNAVAILABLE`; scanners retry with the same `eventId`. | Ready again; scans are accepted. |
+| Tracking | Ready. Reads work, but no new events are processed (`fetching messages failed, will retry`). | The consumer continues where it stopped. |
+
+Every service logs `NATS connection lost` once when the connection drops and
+`NATS connection restored` once when it is back. If the service was started during the outage, it
+logs `waiting for NATS` instead, at most about every 30 seconds.
+
+Check after an outage: `docker compose ps` (all services healthy), the consumer backlog (below)
+falling, and in Shipment no unpublished outbox rows:
+
+```sh
+docker compose exec postgres psql -U postgres -d shipment_db \
+  -c "SELECT count(*) FROM outbox WHERE published_at IS NULL"
+```
+
+If NATS lost its data volume, run `nats-setup` again and reset `tracking_db` together with the
+stream ([ADR-0014](docs/adr/0014-tracking-stores-every-message.md)).
+
 ## Checking the consumer backlog
 
 ```sh

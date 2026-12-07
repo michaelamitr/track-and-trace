@@ -44,7 +44,7 @@ function buildTestApp(pool: pg.Pool): Promise<FastifyInstance> {
     getHistory: createGetHistory({ pool }),
     getAnomalies: createGetAnomalies({ pool }),
     listQuarantine: createListQuarantine({ pool }),
-    checks: createHealthChecks({ pool, nc: nats.nc }),
+    checks: createHealthChecks({ pool, nc: () => nats.nc }),
     logger: false,
   })
 }

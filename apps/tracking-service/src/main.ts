@@ -1,8 +1,7 @@
-import { jetstream, jetstreamManager } from '@nats-io/jetstream'
-import type { NatsConnection } from '@nats-io/transport-node'
+import { jetstream } from '@nats-io/jetstream'
 import { createPool, verifyNoPendingMigrations } from '@tt/db'
 import { cleanUpAfterFailedStart } from '@tt/lifecycle'
-import { closeNats, connectNats, verifyConsumer, verifyStream, type ConsumeHandle } from '@tt/messaging'
+import { startNatsInBackground, verifyConsumer, verifyStream, type ConsumeHandle, type NatsStartup } from '@tt/messaging'
 import type { FastifyInstance } from 'fastify'
 import type pg from 'pg'
 import { pino } from 'pino'
@@ -13,68 +12,87 @@ import { startTrackingConsumer } from './consumer.js'
 import { MIGRATIONS_DIR } from './db/migrations.js'
 import { createHealthChecks } from './health.js'
 import { buildApp } from './http/app.js'
-import { shutdown } from './shutdown.js'
+import { shutdown, shutdownSteps, type ShutdownDeps } from './shutdown.js'
 
 // Structured JSON logs. Config values are never logged: the database URL contains a password.
 const log = pino({ base: { service: 'tracking' } })
 
 let pool: pg.Pool | undefined
-let nc: NatsConnection | undefined
-let consumer: ConsumeHandle | undefined
 let app: FastifyInstance | undefined
+let nats: NatsStartup | undefined
+// Started once NATS is connected and the stream and consumer are verified (ADR-0016 rule 4).
+let consumer: ConsumeHandle | undefined
+let closing = false
+
+// Getters: each stop step sees what is open when it runs, not when the signal came.
+const running: ShutdownDeps = {
+  get nats() {
+    return nats
+  },
+  get consumer() {
+    return consumer
+  },
+  get app() {
+    return app
+  },
+  get pool() {
+    return pool
+  },
+}
+
+/** Logs the error and exits with 1 after closing what was opened. */
+async function failStart(err: unknown): Promise<never> {
+  closing = true
+  log.fatal({ err }, 'startup failed')
+  // Under the same deadline as a shutdown (ADR-0015 rule 5).
+  process.exit(await cleanUpAfterFailedStart(shutdownSteps(running), { log }))
+}
+
+const onSignal = (signal: NodeJS.Signals) => {
+  if (closing) return
+  closing = true
+  log.info({ signal }, 'shutting down')
+  void shutdown(running, log).then((code) => process.exit(code))
+}
+process.once('SIGINT', onSignal)
+process.once('SIGTERM', onSignal)
 
 try {
   const config = loadConfig()
 
-  pool = createPool(config.databaseUrl, log)
-  await verifyNoPendingMigrations(pool, MIGRATIONS_DIR)
+  // Fail fast: the database must be reachable and up to date; the restart policy starts us again.
+  const openPool = createPool(config.databaseUrl, log)
+  pool = openPool
+  await verifyNoPendingMigrations(openPool, MIGRATIONS_DIR)
 
-  nc = await connectNats(config.natsUrl, {
-    name: 'tracking-service',
-    // Never give up reconnecting; consuming continues once NATS is back.
-    maxReconnectAttempts: -1,
-  })
-  const jsm = await jetstreamManager(nc)
-  await verifyStream(jsm)
-  await verifyConsumer(jsm, 'tracking')
-
+  // Reads work before NATS is connected; new events wait in the stream.
   app = await buildApp({
-    getTracking: createGetTracking({ pool }),
-    getHistory: createGetHistory({ pool }),
-    getAnomalies: createGetAnomalies({ pool }),
-    listQuarantine: createListQuarantine({ pool }),
-    checks: createHealthChecks({ pool, nc }),
+    getTracking: createGetTracking({ pool: openPool }),
+    getHistory: createGetHistory({ pool: openPool }),
+    getAnomalies: createGetAnomalies({ pool: openPool }),
+    listQuarantine: createListQuarantine({ pool: openPool }),
+    checks: createHealthChecks({ pool: openPool, nc: () => nats?.connection() }),
     logger: log,
   })
-
-  consumer = await startTrackingConsumer({ js: jetstream(nc), pool, log })
-
-  const running = { consumer, app, nc, pool }
-  let closing = false
-  const onSignal = (signal: NodeJS.Signals) => {
-    if (closing) return
-    closing = true
-    log.info({ signal }, 'shutting down')
-    void shutdown(running, log).then((code) => process.exit(code))
-  }
-  process.once('SIGINT', onSignal)
-  process.once('SIGTERM', onSignal)
-
   await app.listen({ port: config.port, host: config.host })
+
+  // NATS unreachable: wait. Stream or consumer missing or outdated: exit (ADR-0006, amendment 2026-12-04).
+  nats = startNatsInBackground({
+    url: config.natsUrl,
+    name: 'tracking-service',
+    log,
+    async verify(jsm) {
+      await verifyStream(jsm)
+      await verifyConsumer(jsm, 'tracking')
+    },
+    async onReady(nc) {
+      consumer = await startTrackingConsumer({ js: jetstream(nc), pool: openPool, log })
+    },
+  })
+  nats.done.catch((err: unknown) => {
+    if (!closing) void failStart(err)
+  })
 } catch (err) {
-  // Fail fast: a service that cannot reach its dependencies or whose schema is
-  // out of date must not start.
-  log.fatal({ err }, 'startup failed')
-  // Close what was already opened, under the same deadline as a shutdown (ADR-0015 rule 5).
-  const opened = { consumer, app, nc, pool }
-  const code = await cleanUpAfterFailedStart(
-    [
-      { name: 'consumer', run: async () => opened.consumer?.stop() },
-      { name: 'http', run: async () => opened.app?.close() },
-      { name: 'nats', run: async () => opened.nc && closeNats(opened.nc, { log }) },
-      { name: 'pool', run: async () => opened.pool?.end() },
-    ],
-    { log },
-  )
-  process.exit(code)
+  // Fail fast: invalid configuration, the database unreachable or not migrated, or the port taken.
+  await failStart(err)
 }

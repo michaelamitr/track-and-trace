@@ -1,12 +1,19 @@
 name: track-and-trace
 
+# The whole system: docker compose up --build -d
+# Only NATS and Postgres, for pnpm dev:*: pnpm infra:up
+# The two modes use the same ports and must not run at the same time (ADR-0016).
+#
+# Connection URLs are composed here from the passwords in .env; nothing else is
+# read from .env, and every container gets only the variables it needs.
+
 services:
   nats:
     image: nats:2.14-alpine
-    command: ["-js", "-sd", "/data", "-m", "8222"]     
+    command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:
-       - "127.0.0.1:4222:4222"
-       - "127.0.0.1:8222:8222"
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
     volumes:
       - nats-data:/data
     healthcheck:
@@ -30,10 +37,121 @@ services:
       - postgres-data:/var/lib/postgresql
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
+      # Over TCP: while the init scripts run, the server listens only on its socket,
+      # so this passes only once the roles and databases exist.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # One-off setup: run to completion, never restarted; safe to run again.
+
+  nats-setup:
+    # Its own image, from @tt/messaging, which owns the stream and consumer config.
+    build:
+      context: .
+      dockerfile: packages/messaging/Dockerfile
+    environment:
+      NATS_URL: nats://nats:4222
+    depends_on:
+      nats:
+        condition: service_healthy
+    restart: "no"
+
+  shipment-migrate:
+    build:
+      context: .
+      dockerfile: apps/shipment-service/Dockerfile
+    command: ["node", "--import", "tsx", "src/db/migrate-cli.ts", "up"]
+    environment:
+      SHIPMENT_MIGRATIONS_DATABASE_URL: postgres://shipment_owner:${SHIPMENT_OWNER_PASSWORD:?Set SHIPMENT_OWNER_PASSWORD in .env}@postgres:5432/shipment_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  tracking-migrate:
+    build:
+      context: .
+      dockerfile: apps/tracking-service/Dockerfile
+    command: ["node", "--import", "tsx", "src/db/migrate-cli.ts", "up"]
+    environment:
+      TRACKING_MIGRATIONS_DATABASE_URL: postgres://tracking_owner:${TRACKING_OWNER_PASSWORD:?Set TRACKING_OWNER_PASSWORD in .env}@postgres:5432/tracking_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # Services: start without NATS and wait for it (ADR-0016); exit if Postgres is
+  # unreachable at startup, and are then restarted.
+
+  shipment-service:
+    build:
+      context: .
+      dockerfile: apps/shipment-service/Dockerfile
+    environment:
+      SHIPMENT_DATABASE_URL: postgres://shipment_service:${SHIPMENT_SERVICE_PASSWORD:?Set SHIPMENT_SERVICE_PASSWORD in .env}@postgres:5432/shipment_db
+      NATS_URL: nats://nats:4222
+      HOST: 0.0.0.0
+      SHIPMENT_PORT: "3001"
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      shipment-migrate:
+        condition: service_completed_successfully
+      nats-setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck: &service-healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3001/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+
+  scan-ingestion-service:
+    build:
+      context: .
+      dockerfile: apps/scan-ingestion-service/Dockerfile
+    environment:
+      NATS_URL: nats://nats:4222
+      HOST: 0.0.0.0
+      SCAN_INGESTION_PORT: "3002"
+    ports:
+      - "127.0.0.1:3002:3002"
+    depends_on:
+      nats-setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      <<: *service-healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3002/health/ready"]
+
+  tracking-service:
+    build:
+      context: .
+      dockerfile: apps/tracking-service/Dockerfile
+    environment:
+      TRACKING_DATABASE_URL: postgres://tracking_service:${TRACKING_SERVICE_PASSWORD:?Set TRACKING_SERVICE_PASSWORD in .env}@postgres:5432/tracking_db
+      NATS_URL: nats://nats:4222
+      HOST: 0.0.0.0
+      TRACKING_PORT: "3003"
+    ports:
+      - "127.0.0.1:3003:3003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      tracking-migrate:
+        condition: service_completed_successfully
+      nats-setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      <<: *service-healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3003/health/ready"]
 
 volumes:
   nats-data:

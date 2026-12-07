@@ -1,0 +1,30 @@
+# The build context of every service image is the repository root (ADR-0016).
+# Only sources and manifests go in; never secrets, dependencies or tests.
+
+# Secrets and local state
+.env
+.env.*
+.git
+.gitignore
+.claude
+.vscode
+.idea
+
+# Installed and generated files: dependencies are installed in the image
+**/node_modules
+**/dist
+**/*.log
+
+# Tests and test helpers: not needed at runtime
+**/*.test.ts
+**/test-*.ts
+**/testing.ts
+**/vitest.config.ts
+
+# Documentation and the local infrastructure
+*.md
+docs
+infra
+compose.yaml
+**/Dockerfile
+.dockerignore

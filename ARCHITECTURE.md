@@ -130,8 +130,10 @@ Which events each consumer receives follows [EVENTS.md](EVENTS.md).
 - `Nats-Msg-Id` = `eventId` is a per-producer choice: Shipment uses it, Scan ingestion does not,
   so duplicate and conflicting scans reach the consumers (ADR-0010).
 - `correlationId` = `shipmentId` for every event (see [EVENTS.md](EVENTS.md)).
-- The stream and durable consumers are created by `pnpm nats:setup` before services
-  start; services only verify them and fail fast.
+- The stream and durable consumers are created by `pnpm nats:setup` (in compose: `nats-setup`)
+  before services start; services only verify them. A missing or outdated setup ends the service;
+  an unreachable NATS does not: the service waits for it
+  ([ADR-0016](docs/adr/0016-compose-and-service-containers.md)).
 - Business order comes from `occurredAt`, not arrival order – see
   [docs/tracking-projection.md](docs/tracking-projection.md).
 - Services read only their own database; HTTP GET endpoints never read from
@@ -165,6 +167,57 @@ The rules are the same for every consumer and are decided in
   answering, and 5 s for acquiring a connection (`connectionTimeoutMillis`), all `503` in an HTTP
   request; 5 s for a NATS publish, 2 s for a health check.
 
+## Runtime and deployment
+
+[`compose.yaml`](compose.yaml) runs the whole system with `docker compose up --build -d`
+([ADR-0016](docs/adr/0016-compose-and-service-containers.md)):
+
+| Container | Image | Waits for | Restart |
+|---|---|---|---|
+| `nats` | `nats:2.14-alpine`, JetStream on volume `nats-data` | – | – |
+| `postgres` | `postgres:18-alpine`, volume `postgres-data`, roles and databases from `infra/postgres/init` | – | – |
+| `nats-setup` | [`packages/messaging/Dockerfile`](packages/messaging/Dockerfile): only `@tt/messaging` and its dependencies, runs `setupNats` | `nats` healthy | none (one-off) |
+| `shipment-migrate` / `tracking-migrate` | the service's image, runs its migrations as `*_owner` | `postgres` healthy | none (one-off) |
+| `shipment-service` | [`apps/shipment-service/Dockerfile`](apps/shipment-service/Dockerfile) | `postgres`, `shipment-migrate`, `nats-setup` | `unless-stopped` |
+| `scan-ingestion-service` | [`apps/scan-ingestion-service/Dockerfile`](apps/scan-ingestion-service/Dockerfile) | `nats-setup` | `unless-stopped` |
+| `tracking-service` | [`apps/tracking-service/Dockerfile`](apps/tracking-service/Dockerfile) | `postgres`, `tracking-migrate`, `nats-setup` | `unless-stopped` |
+
+- Each service image is `node:24-alpine` with the service, the workspace packages it imports and
+  their production dependencies, run as `node --import tsx src/main.ts` by the user `node`.
+- Configuration is only environment variables. Connection URLs are composed in `compose.yaml` from
+  the passwords in `.env`; each container gets only what it needs (a migrate container only its
+  owner URL, a service only its runtime-role URL). No secret is in an image.
+- The container health check is the service's `GET /health/ready` (ADR-0012). Ports are published
+  on `127.0.0.1` only (3001–3003; NATS 4222 and 8222, Postgres 5432).
+- Startup: HTTP first; the NATS connection is made in the background and retried without a limit.
+  NATS unreachable → wait (logged at most about every 30 s); stream or consumer missing or outdated
+  → exit. Only once connected and verified does Tracking start consuming, Shipment start its outbox
+  relay, and Scan Ingestion accept scans. An unreachable Postgres or a pending migration still
+  ends the process; the restart policy starts it again.
+- Every service logs a lost and a restored NATS connection once each.
+- Development mode: `pnpm infra:up` starts only `nats` and `postgres`; the services run on the host
+  with `pnpm dev:*`. The two modes use the same ports and must not run at the same time.
+
+## Limits and known trade-offs
+
+- **TypeScript at runtime.** The containers run the sources with tsx, like the integration tests.
+  Every start compiles, which costs start-up time and memory, and tsx and esbuild are in the
+  images. Production would build one JavaScript bundle per service and run it with plain `node`.
+- **Setup is a separate step.** The services do not start their NATS work, or start at all for
+  the database, before `nats-setup` and their migration have run. If `nats-setup` fails at
+  `compose up`, the services are not started; run `docker compose up -d` again.
+- **The NATS setup is verified once**, after the first connection. A stream deleted later is
+  noticed by Scan Ingestion's readiness and failed publishes and fetches, not by an exit.
+- **Waiting looks healthy for Shipment and Tracking.** A service started while NATS is down is
+  ready (its database works) although Tracking does not consume and Shipment's outbox grows; only
+  `checks.nats` and the logs show it (ADR-0012).
+- **No orchestrator.** Docker restarts a container that exits, not one that is unhealthy. There is
+  one instance per service.
+- **One machine, local credentials.** Passwords come from `.env`, not a secret store, and are
+  visible to anyone who can inspect the containers.
+- **The two modes share ports**, so the system in compose and `pnpm dev:*` cannot run side by
+  side.
+
 ## Further reading
 
 - [EVENTS.md](EVENTS.md) – event catalogue and contracts
@@ -175,4 +228,5 @@ The rules are the same for every consumer and are decided in
 - [docs/adr/README.md](docs/adr/README.md) – architecture decision records
 - [docs/tracking-projection.md](docs/tracking-projection.md) – tracking projection rules
 - [docs/acceptance-scenarios.md](docs/acceptance-scenarios.md) – acceptance scenarios
+- [README.md](README.md) – how to run the system and the tests
 - [AI_USAGE.md](AI_USAGE.md) – AI usage log

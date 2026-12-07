@@ -16,11 +16,11 @@
   "dependencies": {
     "@nats-io/jetstream": "^3.4.0",
     "@nats-io/transport-node": "^3.4.0",
-    "@tt/contracts": "workspace:*"
+    "@tt/contracts": "workspace:*",
+    "tsx": "^4.23.15"
   },
   "devDependencies": {
     "testcontainers": "^12.2.1",
-    "tsx": "^4.23.15",
     "yaml": "^2.9.1"
   }
 }

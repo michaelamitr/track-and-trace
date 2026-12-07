@@ -1,9 +1,8 @@
-import { jetstream, jetstreamManager } from '@nats-io/jetstream'
-import type { NatsConnection } from '@nats-io/transport-node'
+import { jetstream } from '@nats-io/jetstream'
 import { createPool, verifyNoPendingMigrations } from '@tt/db'
-import { cleanUpAfterFailedStart, runShutdown } from '@tt/lifecycle'
+import { cleanUpAfterFailedStart, runShutdown, type ShutdownStep } from '@tt/lifecycle'
+import { startNatsInBackground, verifyStream, type NatsStartup } from '@tt/messaging'
 import type { FastifyInstance } from 'fastify'
-import { closeNats, connectNats, verifyStream } from '@tt/messaging'
 import type pg from 'pg'
 import { pino } from 'pino'
 import { createGetShipment } from './application/get-shipment.js'
@@ -18,71 +17,72 @@ import { startOutboxRelay, type OutboxRelay } from './outbox/relay.js'
 const log = pino({ base: { service: 'shipment' } })
 
 let pool: pg.Pool | undefined
-let nc: NatsConnection | undefined
 let app: FastifyInstance | undefined
+let nats: NatsStartup | undefined
+// Started once NATS is connected and the stream is verified (ADR-0016 rule 4).
 let relay: OutboxRelay | undefined
+let closing = false
+
+// ADR-0015 rule 5: the relay first, so its round can commit while the database and NATS are open.
+// Waiting for NATS stops before, so no relay can start after its step.
+function stopSteps(): ShutdownStep[] {
+  return [
+    { name: 'nats startup', run: async () => nats?.stopWaiting() },
+    { name: 'outbox relay', run: async () => relay?.stop() },
+    { name: 'http', run: async () => app?.close() },
+    { name: 'nats', run: async () => nats?.close() },
+    { name: 'pool', run: async () => pool?.end() },
+  ]
+}
+
+/** Logs the error and exits with 1 after closing what was opened. */
+async function failStart(err: unknown): Promise<never> {
+  closing = true
+  log.fatal({ err }, 'startup failed')
+  // Under the same deadline as a shutdown (ADR-0015 rule 5).
+  process.exit(await cleanUpAfterFailedStart(stopSteps(), { log }))
+}
+
+const shutdown = (signal: NodeJS.Signals) => {
+  if (closing) return
+  closing = true
+  log.info({ signal }, 'shutting down')
+  void runShutdown(stopSteps(), { log }).then((code) => process.exit(code))
+}
+process.once('SIGINT', shutdown)
+process.once('SIGTERM', shutdown)
 
 try {
   const config = loadConfig()
 
-  pool = createPool(config.databaseUrl, log)
-  await verifyNoPendingMigrations(pool, MIGRATIONS_DIR)
+  // Fail fast: the database must be reachable and up to date; the restart policy starts us again.
+  const openPool = createPool(config.databaseUrl, log)
+  pool = openPool
+  await verifyNoPendingMigrations(openPool, MIGRATIONS_DIR)
 
-  nc = await connectNats(config.natsUrl, {
-    name: 'shipment-service',
-    // Never give up reconnecting; the outbox relay retries until NATS is back.
-    maxReconnectAttempts: -1,
-  })
-  await verifyStream(await jetstreamManager(nc))
-  const js = jetstream(nc)
-
-  const httpApp = await buildApp({
-    registerShipment: createRegisterShipment({ pool }),
-    getShipment: createGetShipment({ pool }),
-    checks: createHealthChecks({ pool, nc }),
+  // Registrations are accepted before NATS is connected: their events wait in the outbox.
+  app = await buildApp({
+    registerShipment: createRegisterShipment({ pool: openPool }),
+    getShipment: createGetShipment({ pool: openPool }),
+    checks: createHealthChecks({ pool: openPool, nc: () => nats?.connection() }),
     logger: log,
   })
+  await app.listen({ port: config.port, host: config.host })
 
-  app = httpApp
-  const runningRelay = startOutboxRelay({ pool, js, log: log.child({ component: 'outbox-relay' }) })
-  relay = runningRelay
-
-  const openPool = pool
-  const openNc = nc
-  let closing = false
-  // ADR-0015 rule 5: the relay first, so its round can commit while the database and NATS are open.
-  const shutdown = (signal: NodeJS.Signals) => {
-    if (closing) return
-    closing = true
-    log.info({ signal }, 'shutting down')
-    void runShutdown(
-      [
-        { name: 'outbox relay', run: () => runningRelay.stop() },
-        { name: 'http', run: () => httpApp.close() },
-        { name: 'nats', run: () => closeNats(openNc, { log }) },
-        { name: 'pool', run: () => openPool.end() },
-      ],
-      { log },
-    ).then((code) => process.exit(code))
-  }
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
-
-  await httpApp.listen({ port: config.port, host: config.host })
+  // NATS unreachable: wait. Stream missing: exit (ADR-0006, amendment 2026-12-04).
+  nats = startNatsInBackground({
+    url: config.natsUrl,
+    name: 'shipment-service',
+    log,
+    verify: verifyStream,
+    onReady(nc) {
+      relay = startOutboxRelay({ pool: openPool, js: jetstream(nc), log: log.child({ component: 'outbox-relay' }) })
+    },
+  })
+  nats.done.catch((err: unknown) => {
+    if (!closing) void failStart(err)
+  })
 } catch (err) {
-  // Fail fast: a service that cannot reach its dependencies or whose schema is
-  // out of date must not start.
-  log.fatal({ err }, 'startup failed')
-  // Close what was already opened, under the same deadline as a shutdown (ADR-0015 rule 5).
-  const opened = { relay, app, nc, pool }
-  const code = await cleanUpAfterFailedStart(
-    [
-      { name: 'outbox relay', run: async () => opened.relay?.stop() },
-      { name: 'http', run: async () => opened.app?.close() },
-      { name: 'nats', run: async () => opened.nc && closeNats(opened.nc, { log }) },
-      { name: 'pool', run: async () => opened.pool?.end() },
-    ],
-    { log },
-  )
-  process.exit(code)
+  // Fail fast: invalid configuration, the database unreachable or not migrated, or the port taken.
+  await failStart(err)
 }

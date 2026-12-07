@@ -1,6 +1,6 @@
 # ADR-0012: Readiness reflects the request path
 
-Status: Accepted (recorded 2026-11-20, amended 2026-11-23)
+Status: Accepted (recorded 2026-11-20, amended 2026-11-23 and 2026-12-04)
 
 ## Context
 
@@ -40,6 +40,18 @@ updated together in the next step. SLA monitoring and Notification follow the sa
 Implemented: Shipment now reports NATS only for information and requires its database; Scan
 Ingestion requires NATS. The rule is implemented once, in the health routes of `@tt/http`
 ([ADR-0013](0013-shared-infrastructure-packages.md)).
+
+## Amendment 2026-12-04
+
+Scan Ingestion's `nats` check asks JetStream for the stream `LOGISTICS_EVENTS` with a short time
+limit instead of measuring `nc.rtt()`. A round trip to the server can succeed while JetStream does
+not accept publishes yet or the stream is missing, and `POST /scans` would then fail
+([ADR-0016](0016-compose-and-service-containers.md)). Before the first connection the check fails.
+Shipment and Tracking are unchanged.
+
+| Service | Ready when | Reported only |
+|---|---|---|
+| Scan Ingestion | JetStream answers for the stream | – |
 
 ## Rejected alternatives
 

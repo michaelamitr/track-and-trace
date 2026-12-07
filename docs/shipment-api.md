@@ -148,8 +148,12 @@ duplicate window and by the consumers' inbox. Every event of a shipment has
 | `SHIPMENT_PORT` | `3001` | |
 | `HOST` | `127.0.0.1` | |
 
-At startup the service fails fast if the configuration is invalid, a migration is pending
-("Run pnpm db:migrate first."), NATS is unreachable or the stream is missing.
+At startup the service fails fast if the configuration is invalid, the database is unreachable,
+a migration is pending ("Run pnpm db:migrate first.") or the stream is missing ("Run
+`pnpm nats:setup` first."). HTTP starts before NATS: if NATS is unreachable, the service waits for
+it without a limit, accepts registrations meanwhile (their events wait in the outbox) and starts
+the outbox relay once NATS is connected and the stream is verified
+([ADR-0016](adr/0016-compose-and-service-containers.md)).
 
 ## Simplifications (MVP)
 

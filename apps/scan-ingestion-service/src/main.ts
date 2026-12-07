@@ -1,68 +1,78 @@
-import { jetstream, jetstreamManager } from '@nats-io/jetstream'
-import type { NatsConnection } from '@nats-io/transport-node'
-import { cleanUpAfterFailedStart, runShutdown } from '@tt/lifecycle'
+import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from '@nats-io/jetstream'
+import { cleanUpAfterFailedStart, runShutdown, type ShutdownStep } from '@tt/lifecycle'
+import { publishEvent, startNatsInBackground, verifyStream, type NatsStartup } from '@tt/messaging'
 import type { FastifyInstance } from 'fastify'
-import { closeNats, connectNats, publishEvent, verifyStream } from '@tt/messaging'
 import { pino } from 'pino'
 import { createIngestScan } from './application/ingest-scan.js'
 import { loadConfig } from './config.js'
-import { createHealthChecks } from './health.js'
+import { createHealthChecks, STREAM_CHECK_TIMEOUT_MS } from './health.js'
 import { buildApp } from './http/app.js'
 
 // Structured JSON logs. Config values are never logged.
 const log = pino({ base: { service: 'scan-ingestion' } })
 
-let nc: NatsConnection | undefined
 let app: FastifyInstance | undefined
+let nats: NatsStartup | undefined
+// Set once NATS is connected and the stream is verified (ADR-0016 rule 4).
+let js: JetStreamClient | undefined
+let jsm: JetStreamManager | undefined
+let closing = false
+
+// ADR-0015 rule 5: HTTP first, so requests in progress can still publish.
+function stopSteps(): ShutdownStep[] {
+  return [
+    { name: 'nats startup', run: async () => nats?.stopWaiting() },
+    { name: 'http', run: async () => app?.close() },
+    { name: 'nats', run: async () => nats?.close() },
+  ]
+}
+
+/** Logs the error and exits with 1 after closing what was opened. */
+async function failStart(err: unknown): Promise<never> {
+  closing = true
+  log.fatal({ err }, 'startup failed')
+  // Under the same deadline as a shutdown (ADR-0015 rule 5).
+  process.exit(await cleanUpAfterFailedStart(stopSteps(), { log }))
+}
+
+const shutdown = (signal: NodeJS.Signals) => {
+  if (closing) return
+  closing = true
+  log.info({ signal }, 'shutting down')
+  void runShutdown(stopSteps(), { log }).then((code) => process.exit(code))
+}
+process.once('SIGINT', shutdown)
+process.once('SIGTERM', shutdown)
 
 try {
   const config = loadConfig()
 
-  nc = await connectNats(config.natsUrl, {
-    name: 'scan-ingestion-service',
-    // Never give up reconnecting; scans get 503 while NATS is down and succeed once it is back.
-    maxReconnectAttempts: -1,
-  })
-  await verifyStream(await jetstreamManager(nc))
-  const js = jetstream(nc)
-
-  const httpApp = await buildApp({
-    ingestScan: createIngestScan({ publish: (event, options) => publishEvent(js, event, options) }),
-    checks: createHealthChecks({ nc }),
+  app = await buildApp({
+    // Until NATS is connected and verified every scan gets 503 DEPENDENCY_UNAVAILABLE.
+    ingestScan: createIngestScan({
+      publish: (event, options) =>
+        js ? publishEvent(js, event, options) : Promise.reject(new Error('Not connected to NATS yet.')),
+    }),
+    checks: createHealthChecks({ jsm: () => jsm }),
     logger: log,
   })
+  await app.listen({ port: config.port, host: config.host })
 
-  const openNc = nc
-  let closing = false
-  // ADR-0015 rule 5: HTTP first, so requests in progress can still publish.
-  const shutdown = (signal: NodeJS.Signals) => {
-    if (closing) return
-    closing = true
-    log.info({ signal }, 'shutting down')
-    void runShutdown(
-      [
-        { name: 'http', run: () => httpApp.close() },
-        { name: 'nats', run: () => closeNats(openNc, { log }) },
-      ],
-      { log },
-    ).then((code) => process.exit(code))
-  }
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
-
-  app = httpApp
-  await httpApp.listen({ port: config.port, host: config.host })
+  // NATS unreachable: wait. Stream missing: exit (ADR-0006, amendment 2026-12-04).
+  nats = startNatsInBackground({
+    url: config.natsUrl,
+    name: 'scan-ingestion-service',
+    log,
+    verify: verifyStream,
+    async onReady(nc) {
+      jsm = await jetstreamManager(nc, { timeout: STREAM_CHECK_TIMEOUT_MS })
+      js = jetstream(nc)
+    },
+  })
+  nats.done.catch((err: unknown) => {
+    if (!closing) void failStart(err)
+  })
 } catch (err) {
-  // Fail fast: a service that cannot reach NATS or whose stream is missing must not start.
-  log.fatal({ err }, 'startup failed')
-  // Close what was already opened, under the same deadline as a shutdown (ADR-0015 rule 5).
-  const opened = { app, nc }
-  const code = await cleanUpAfterFailedStart(
-    [
-      { name: 'http', run: async () => opened.app?.close() },
-      { name: 'nats', run: async () => opened.nc && closeNats(opened.nc, { log }) },
-    ],
-    { log },
-  )
-  process.exit(code)
+  // Fail fast: invalid configuration, or the port is taken.
+  await failStart(err)
 }

@@ -1,6 +1,6 @@
 # ADR-0006: Shared messaging package
 
-Status: Accepted (recorded 2026-11-07, amended 2026-11-08, 2026-11-16 and 2026-11-25)
+Status: Accepted (recorded 2026-11-07, amended 2026-11-08, 2026-11-16, 2026-11-25 and 2026-12-04)
 
 ## Context
 
@@ -49,6 +49,21 @@ The behaviour of `consumeEvents` on failure is defined in
 permanent errors are naked with a growing delay and quarantined from the 5th delivery on, and
 invalid messages are quarantined and acked instead of terminated. `max_deliver` is unlimited. The
 ack after the handler resolves is unchanged.
+
+## Amendment 2026-12-04
+
+Services start without NATS ([ADR-0016](0016-compose-and-service-containers.md)). The startup
+check distinguishes:
+
+- **NATS unreachable** (no connection, or JetStream does not answer yet): the service keeps
+  waiting in the background without a limit and logs it; HTTP is served meanwhile.
+- **NATS reachable, but the stream or the service's consumer is missing or has an outdated
+  config**: the service exits non-zero with the existing message. The fail fast for a missing setup
+  stays.
+
+The setup step now also runs as the one-off container `nats-setup` in compose. The consequence
+"services cannot start before the setup step has run" now means: they do not start their NATS work
+before it.
 
 ## Rejected alternatives
 

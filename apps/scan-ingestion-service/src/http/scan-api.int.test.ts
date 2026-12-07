@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { jetstream } from '@nats-io/jetstream'
+import { jetstream, jetstreamManager } from '@nats-io/jetstream'
 import type { NatsConnection } from '@nats-io/transport-node'
 import { connectNats, ensureStream, LOGISTICS_STREAM, publishEvent } from '@tt/messaging'
 import { startNats, streamMessages, type TestNats } from '@tt/messaging/testing'
 import type { FastifyInstance } from 'fastify'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createIngestScan } from '../application/ingest-scan.js'
-import { createHealthChecks } from '../health.js'
+import { createHealthChecks, STREAM_CHECK_TIMEOUT_MS } from '../health.js'
 import { buildApp } from './app.js'
 
 const NOW = new Date('2026-10-28T09:31:12Z')
@@ -21,9 +21,11 @@ beforeAll(async () => {
   serviceNc = await connectNats(nats.url, { maxReconnectAttempts: -1, reconnectTimeWait: 200 })
   // A short publish timeout keeps the NATS-down test short; main.ts uses the client default.
   const js = jetstream(serviceNc, { timeout: 1_000 })
+  // As main.ts creates it once connected.
+  const jsm = await jetstreamManager(serviceNc, { timeout: STREAM_CHECK_TIMEOUT_MS })
   app = await buildApp({
     ingestScan: createIngestScan({ publish: (event, options) => publishEvent(js, event, options) }),
-    checks: createHealthChecks({ nc: serviceNc }),
+    checks: createHealthChecks({ jsm: () => jsm }),
     now: () => NOW,
     logger: false,
   })
@@ -121,6 +123,22 @@ describe('POST /scans', () => {
     expect(res.json()).toEqual({ status: 'ready', checks: { nats: 'ok' } })
   })
 
+  it('c. GET /health/ready returns 503 while NATS is up but the stream is missing, 200 once it exists', async () => {
+    await nats.jsm.streams.delete(LOGISTICS_STREAM.name)
+    try {
+      expect(await serviceNc.rtt()).toBeGreaterThanOrEqual(0)
+      const missing = await app.inject({ method: 'GET', url: '/health/ready' })
+      expect(missing.statusCode).toBe(503)
+      expect(missing.json()).toEqual({ status: 'not_ready', checks: { nats: 'failed' } })
+    } finally {
+      await ensureStream(nats.jsm)
+    }
+
+    const present = await app.inject({ method: 'GET', url: '/health/ready' })
+    expect(present.statusCode).toBe(200)
+    expect(present.json()).toEqual({ status: 'ready', checks: { nats: 'ok' } })
+  })
+
   it('AC-07: answers 503 while NATS is down; the retry with the same eventId succeeds after recovery', async () => {
     const body = newBody()
     await nats.stopServer()
@@ -136,8 +154,8 @@ describe('POST /scans', () => {
       await nats.startServer()
     }
 
-    // Like a scanner: retry the same scan until it is accepted. /health/ready (core NATS) can
-    // turn green before JetStream has recovered, so the first retries may still get 503.
+    // Like a scanner: retry the same scan until it is accepted; the first retries may still get
+    // 503 while JetStream recovers.
     await vi.waitFor(
       async () => {
         expect((await post(body)).statusCode).toBe(202)

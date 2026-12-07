@@ -28,7 +28,7 @@ beforeAll(async () => {
   app = await buildApp({
     registerShipment: createRegisterShipment({ pool: db.pool }),
     getShipment: createGetShipment({ pool: db.pool }),
-    checks: createHealthChecks({ pool: db.pool, nc: serviceNc }),
+    checks: createHealthChecks({ pool: db.pool, nc: () => serviceNc }),
     logger: false,
   })
 })
@@ -274,7 +274,7 @@ describe('database unavailable', () => {
     const deadApp = await buildApp({
       registerShipment: createRegisterShipment({ pool: deadPool }),
       getShipment: createGetShipment({ pool: deadPool }),
-      checks: createHealthChecks({ pool: deadPool, nc: serviceNc }),
+      checks: createHealthChecks({ pool: deadPool, nc: () => serviceNc }),
       logger: false,
     })
     try {

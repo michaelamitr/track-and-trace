@@ -277,13 +277,17 @@ information.
 | `HOST` | `127.0.0.1` | Shared with the other services. |
 | `NATS_URL` | `nats://localhost:4222` | Shared with the other services. |
 
-Local start: `pnpm db:migrate` and `pnpm nats:setup`, then `pnpm dev:tracking`.
+Local start: `pnpm db:migrate` and `pnpm nats:setup`, then `pnpm dev:tracking`; or the whole system
+in compose ([README](../README.md)).
 
 At startup the service fails fast if the configuration is invalid, a migration is pending
-("Run pnpm db:migrate first."), NATS is unreachable, or the stream or the `tracking` consumer is
-missing or the consumer's `max_deliver` or `ack_wait` differ from the declared config ("Run
-`pnpm nats:setup` first."). On `SIGINT` or `SIGTERM` it first stops consuming and lets the message
-in progress finish (a message waiting for the database is naked instead, so it is delivered again
+("Run pnpm db:migrate first."), or the stream or the `tracking` consumer is missing or the
+consumer's `max_deliver` or `ack_wait` differ from the declared config ("Run
+`pnpm nats:setup` first."). HTTP starts before NATS: if NATS is unreachable, the service waits for
+it without a limit, serves reads meanwhile and starts consuming once NATS is connected and the
+stream and consumer are verified ([ADR-0016](adr/0016-compose-and-service-containers.md)).
+On `SIGINT` or `SIGTERM` (also while waiting for NATS) it first stops consuming and lets the
+message in progress finish (a message waiting for the database is naked instead, so it is delivered again
 after the restart), then closes HTTP, NATS (if NATS is unavailable, the connection is closed
 without draining) and the database connections. The whole shutdown has at most 8 seconds; after
 that the service logs an error and exits with code 1

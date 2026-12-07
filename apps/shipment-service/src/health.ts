@@ -4,10 +4,21 @@ import type pg from 'pg'
 
 export type ShipmentHealthChecks = { database: HealthCheck; nats: HealthCheck }
 
-/** A database query works; the NATS connection is up (rtt() throws while disconnected). */
-export function createHealthChecks(deps: { pool: pg.Pool; nc: NatsConnection }): ShipmentHealthChecks {
+/**
+ * A database query works; the NATS connection is up (rtt() throws while
+ * disconnected). `nc` is undefined until the service is connected to NATS and
+ * has verified the stream (ADR-0016).
+ */
+export function createHealthChecks(deps: {
+  pool: pg.Pool
+  nc: () => NatsConnection | undefined
+}): ShipmentHealthChecks {
   return {
     database: () => deps.pool.query('SELECT 1'),
-    nats: () => deps.nc.rtt(),
+    nats: async () => {
+      const nc = deps.nc()
+      if (!nc) throw new Error('Not connected to NATS yet.')
+      await nc.rtt()
+    },
   }
 }
