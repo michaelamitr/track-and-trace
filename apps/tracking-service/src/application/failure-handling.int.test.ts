@@ -7,6 +7,7 @@ import type pg from 'pg'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { startTrackingConsumer } from '../consumer.js'
 import { createHealthChecks } from '../health.js'
+import { createGetMetrics } from '../metrics.js'
 import { buildApp } from '../http/app.js'
 import { parcel, registered, SHIPMENT_ID } from '../test-events.js'
 import {
@@ -22,7 +23,7 @@ import {
   type TestDatabase,
 } from '../test-support.js'
 import { createListQuarantine, createQuarantine } from './quarantine.js'
-import { createGetAnomalies, createGetHistory, createGetTracking } from './read-tracking.js'
+import { createGetAnomalies, createGetHistory, createGetTracking, createIsRebuilding } from './read-tracking.js'
 
 // ADR-0015 with the real Tracking consumer, its quarantine and its HTTP API.
 
@@ -62,6 +63,7 @@ function buildTrackingApp(pool: pg.Pool): Promise<FastifyInstance> {
     getHistory: createGetHistory({ pool }),
     getAnomalies: createGetAnomalies({ pool }),
     listQuarantine: createListQuarantine({ pool }),
+    getMetrics: createGetMetrics({ isRebuilding: createIsRebuilding({ pool }), nc: () => nats.nc }),
     checks: createHealthChecks({ pool, nc: () => nats.nc }),
     logger: false,
   })

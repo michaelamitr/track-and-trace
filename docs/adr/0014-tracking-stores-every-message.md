@@ -1,6 +1,6 @@
 # ADR-0014: Tracking stores every message
 
-Status: Accepted (recorded 2026-11-23, amended 2026-11-25)
+Status: Accepted (recorded 2026-11-23, amended 2026-11-25 and 2026-12-09)
 
 Supersedes [ADR-0011](0011-tracking-read-model.md) and amends
 [ADR-0005](0005-quarantine-conflicting-events.md).
@@ -140,6 +140,18 @@ Failure handling is defined in [ADR-0015](0015-consumer-failure-handling.md).
 - Quarantine rows are an operational record, not derived from the stream: a replay after a code fix
   may not reproduce `PROCESSING_FAILED` rows. What a rebuild does with the quarantine is decided in
   lesson 4.1.
+
+## Amendment 2026-12-09
+
+The rebuild by event replay is decided in [ADR-0017](0017-tracking-rebuild-by-event-replay.md).
+
+- A rebuild empties `quarantined_events` together with the other tables, and the replay
+  quarantines again what still cannot be processed. This closes the open point of the amendment of
+  2026-11-25.
+- The single instance (see Consequences) is enforced: Tracking holds a Postgres advisory lock for
+  its whole life and does not start while another instance or a rebuild holds it.
+- `rebuild_state` (at most one row) marks a rebuild that has not finished. It is not part of the
+  read model.
 
 ## Rejected alternatives
 

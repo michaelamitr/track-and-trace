@@ -17,8 +17,17 @@ const MIGRATIONS = [
   '1795447836000_create-read-model',
   '1795447896000_create-quarantined-events',
   '1795651200000_quarantine-reasons-and-raw-message',
+  '1796774400000_create-rebuild-state',
 ]
-const TABLES = ['quarantined_events', 'received_messages', 'shipment_tracking', 'tracking_conflicts', 'tracking_history']
+const TABLES = [
+  'quarantined_events',
+  'rebuild_state',
+  'received_messages',
+  'shipment_tracking',
+  'tracking_conflicts',
+  'tracking_history',
+]
+const TABLES_BEFORE_REBUILD_STATE = TABLES.filter((table) => table !== 'rebuild_state')
 const TIME = '2026-10-28T09:30:00Z'
 
 let postgres: TestPostgres
@@ -155,12 +164,13 @@ describe('as tracking_service after migrations up', () => {
       'shipment_tracking',
       'received_messages',
       'quarantined_events',
+      'rebuild_state',
     ]) {
       await service.query(`DELETE FROM ${table}`)
     }
   })
 
-  it('has exactly the five tables of ADR-0014', async () => {
+  it('has exactly the five tables of ADR-0014 and rebuild_state of ADR-0017', async () => {
     expect(await tables()).toEqual(TABLES)
   })
 
@@ -373,8 +383,36 @@ describe('as tracking_service after migrations up', () => {
   })
 })
 
+describe('rebuild_state', () => {
+  afterEach(async () => {
+    await service.query('DELETE FROM rebuild_state')
+  })
+
+  it('tracking_service can set and delete the marker', async () => {
+    await service.query('INSERT INTO rebuild_state (started_at) VALUES (now())')
+    expect((await service.query('SELECT singleton FROM rebuild_state')).rows).toEqual([{ singleton: true }])
+    expect((await service.query('DELETE FROM rebuild_state')).rowCount).toBe(1)
+  })
+
+  it('holds at most one row', async () => {
+    await service.query('INSERT INTO rebuild_state (started_at) VALUES (now())')
+    await expect(service.query('INSERT INTO rebuild_state (started_at) VALUES (now())')).rejects.toMatchObject({
+      code: UNIQUE_VIOLATION,
+    })
+    await expect(
+      service.query('INSERT INTO rebuild_state (singleton, started_at) VALUES (false, now())'),
+    ).rejects.toMatchObject({ code: CHECK_VIOLATION })
+  })
+
+  it('requires started_at', async () => {
+    await expect(service.query('INSERT INTO rebuild_state DEFAULT VALUES')).rejects.toMatchObject({
+      code: NOT_NULL_VIOLATION,
+    })
+  })
+})
+
 describe('wall-clock values', () => {
-  it('only shipment_tracking.updated_at and the quarantine have one; nothing else is set by a clock', async () => {
+  it('only shipment_tracking.updated_at, the quarantine and the rebuild marker have one; nothing else is set by a clock', async () => {
     const { rows } = await service.query(
       `SELECT table_name || '.' || column_name AS name FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name <> 'pgmigrations'
@@ -383,6 +421,7 @@ describe('wall-clock values', () => {
     )
     expect(rows.map((row) => row.name)).toEqual([
       'quarantined_events.detected_at',
+      'rebuild_state.started_at',
       'shipment_tracking.delivered_at',
       'shipment_tracking.last_event_at',
       'shipment_tracking.updated_at',
@@ -392,6 +431,7 @@ describe('wall-clock values', () => {
 
 describe('migrations down and up again', () => {
   it('the quarantine migration refuses a table that is not empty', async () => {
+    expect((await run('down')).map((m) => m.name)).toEqual([MIGRATIONS[4]])
     expect((await run('down')).map((m) => m.name)).toEqual([MIGRATIONS[3]])
     try {
       await service.query(
@@ -406,8 +446,11 @@ describe('migrations down and up again', () => {
   })
 
   it('down removes the tables in reverse order, up recreates them', async () => {
+    expect((await run('down')).map((m) => m.name)).toEqual([MIGRATIONS[4]])
+    expect(await tables()).toEqual(TABLES_BEFORE_REBUILD_STATE)
+
     expect((await run('down')).map((m) => m.name)).toEqual([MIGRATIONS[3]])
-    expect(await tables()).toEqual(TABLES)
+    expect(await tables()).toEqual(TABLES_BEFORE_REBUILD_STATE)
 
     expect((await run('down')).map((m) => m.name)).toEqual([MIGRATIONS[2]])
     expect(await tables()).toEqual(['received_messages', 'shipment_tracking', 'tracking_conflicts', 'tracking_history'])
@@ -425,5 +468,7 @@ describe('migrations down and up again', () => {
     await expect(insert('tracking_history', await knownHistoryRow())).resolves.toBeDefined()
     await expect(insert('tracking_conflicts', await knownConflictRow())).resolves.toBeDefined()
     await expect(insert('quarantined_events', quarantineRow())).resolves.toBeDefined()
+    await expect(service.query('INSERT INTO rebuild_state (started_at) VALUES (now())')).resolves.toBeDefined()
+    await service.query('DELETE FROM rebuild_state')
   })
 })

@@ -6,10 +6,18 @@ import type {
   TrackingHistory,
   TrackingState,
 } from '../domain/tracking-view.js'
+import { REBUILDING } from './rebuild-state.js'
 
 // The read side. Every query is ONE statement, so it sees one snapshot and never
 // mixes rows from before and after a concurrent re-projection. It selects from
-// shipment_tracking: no row means that the shipment is not known.
+// shipment_tracking: no row means that the shipment is not known. The same
+// statement reads whether a rebuild is in progress (ADR-0017 R6), so it always
+// returns one row.
+
+/** What a read found, and whether a rebuild was in progress in the same snapshot. */
+export type Read<T> = { rebuilding: boolean; value: T | null }
+
+const FROM_REBUILDING = `FROM (SELECT ${REBUILDING} AS rebuilding) r`
 
 type Queryable = Pick<pg.Pool | pg.PoolClient, 'query'>
 
@@ -40,56 +48,77 @@ function toConflict(conflict: Json<StoredConflict>): StoredConflict {
   return { ...conflict, receivedAt: new Date(conflict.receivedAt) }
 }
 
-export async function findTracking(db: Queryable, shipmentId: string): Promise<TrackingState | null> {
-  const result = await db.query<TrackingState>(
-    `SELECT shipment_id     AS "shipmentId",
-            tracking_number AS "trackingNumber",
-            status,
-            last_location   AS "lastLocation",
-            last_event_at   AS "lastEventAt",
-            delivered_at    AS "deliveredAt",
-            updated_at      AS "updatedAt"
-       FROM shipment_tracking WHERE shipment_id = $1`,
+export async function findTracking(db: Queryable, shipmentId: string): Promise<Read<TrackingState>> {
+  const result = await db.query<{ rebuilding: boolean } & (TrackingState | { [K in keyof TrackingState]: null })>(
+    `SELECT r.rebuilding,
+            s.shipment_id     AS "shipmentId",
+            s.tracking_number AS "trackingNumber",
+            s.status,
+            s.last_location   AS "lastLocation",
+            s.last_event_at   AS "lastEventAt",
+            s.delivered_at    AS "deliveredAt",
+            s.updated_at      AS "updatedAt"
+       ${FROM_REBUILDING}
+       LEFT JOIN shipment_tracking s ON s.shipment_id = $1`,
     [shipmentId],
   )
-  return result.rows[0] ?? null
+  const { rebuilding, ...state } = result.rows[0]!
+  return { rebuilding, value: state.shipmentId === null ? null : (state as TrackingState) }
 }
 
-export async function findHistory(db: Queryable, shipmentId: string): Promise<TrackingHistory | null> {
-  const result = await db.query<{ shipment_id: string; events: Json<StoredHistoryEntry>[] }>(
-    `SELECT s.shipment_id,
+export async function findHistory(db: Queryable, shipmentId: string): Promise<Read<TrackingHistory>> {
+  const result = await db.query<{ rebuilding: boolean; shipment_id: string | null; events: Json<StoredHistoryEntry>[] }>(
+    `SELECT r.rebuilding,
+            s.shipment_id,
             (SELECT coalesce(json_agg(${HISTORY_ENTRY} ORDER BY h.position), '[]')
                FROM tracking_history h
               WHERE h.shipment_id = s.shipment_id) AS events
-       FROM shipment_tracking s WHERE s.shipment_id = $1`,
+       ${FROM_REBUILDING}
+       LEFT JOIN shipment_tracking s ON s.shipment_id = $1`,
     [shipmentId],
   )
-  const row = result.rows[0]
-  return row ? { shipmentId: row.shipment_id, events: row.events.map(toHistoryEntry) } : null
+  const row = result.rows[0]!
+  return {
+    rebuilding: row.rebuilding,
+    value: row.shipment_id === null ? null : { shipmentId: row.shipment_id, events: row.events.map(toHistoryEntry) },
+  }
 }
 
-export async function findAnomalies(db: Queryable, shipmentId: string): Promise<TrackingAnomalies | null> {
+export async function findAnomalies(db: Queryable, shipmentId: string): Promise<Read<TrackingAnomalies>> {
   const result = await db.query<{
-    shipment_id: string
+    rebuilding: boolean
+    shipment_id: string | null
     after_delivery: Json<StoredHistoryEntry>[]
     conflicts: Json<StoredConflict>[]
   }>(
-    `SELECT s.shipment_id,
+    `SELECT r.rebuilding,
+            s.shipment_id,
             (SELECT coalesce(json_agg(${HISTORY_ENTRY} ORDER BY h.position), '[]')
                FROM tracking_history h
               WHERE h.shipment_id = s.shipment_id AND h.is_anomaly) AS after_delivery,
             (SELECT coalesce(json_agg(${CONFLICT} ORDER BY c.stream_sequence), '[]')
                FROM tracking_conflicts c
               WHERE c.shipment_id = s.shipment_id) AS conflicts
-       FROM shipment_tracking s WHERE s.shipment_id = $1`,
+       ${FROM_REBUILDING}
+       LEFT JOIN shipment_tracking s ON s.shipment_id = $1`,
     [shipmentId],
   )
-  const row = result.rows[0]
-  return row
-    ? {
-        shipmentId: row.shipment_id,
-        afterDelivery: row.after_delivery.map(toHistoryEntry),
-        conflicts: row.conflicts.map(toConflict),
-      }
-    : null
+  const row = result.rows[0]!
+  return {
+    rebuilding: row.rebuilding,
+    value:
+      row.shipment_id === null
+        ? null
+        : {
+            shipmentId: row.shipment_id,
+            afterDelivery: row.after_delivery.map(toHistoryEntry),
+            conflicts: row.conflicts.map(toConflict),
+          },
+  }
+}
+
+/** Whether a rebuild is in progress (GET /metrics). */
+export async function findRebuilding(db: Queryable): Promise<boolean> {
+  const result = await db.query<{ rebuilding: boolean }>(`SELECT ${REBUILDING} AS rebuilding`)
+  return result.rows[0]!.rebuilding
 }

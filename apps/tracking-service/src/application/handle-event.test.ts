@@ -5,7 +5,7 @@ import { createEventHandler } from './handle-event.js'
 const log = { info: vi.fn(), warn: vi.fn() }
 const processEvent = vi.fn()
 const handle = createEventHandler({ processEvent, log })
-const metadata = { streamSequence: 42, subject: 'logistics.parcel.delivered.v1', deliveryCount: 1 }
+const metadata = { streamSequence: 42, subject: 'logistics.parcel.delivered.v1', deliveryCount: 1, pending: 0 }
 
 beforeEach(() => {
   vi.resetAllMocks()

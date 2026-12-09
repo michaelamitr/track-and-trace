@@ -10,7 +10,8 @@
     "test:integration": "vitest run --project integration",
     "typecheck": "tsc --noEmit",
     "db:migrate": "tsx --env-file=../../.env src/db/migrate-cli.ts up",
-    "db:migrate:down": "tsx --env-file=../../.env src/db/migrate-cli.ts down"
+    "db:migrate:down": "tsx --env-file=../../.env src/db/migrate-cli.ts down",
+    "tracking:rebuild": "tsx --env-file=../../.env src/rebuild/cli.ts"
   },
   "dependencies": {
     "@nats-io/jetstream": "^3.4.0",

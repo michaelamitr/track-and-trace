@@ -6,6 +6,8 @@ export type ShutdownDeps = {
   /** Exists only once NATS was connected and verified. */
   consumer?: { stop(): Promise<void> }
   app?: { close(): Promise<unknown> }
+  /** The instance lock (ADR-0017); released after consuming has stopped. */
+  lock?: { release(): Promise<void> }
   pool?: { end(): Promise<void> }
 }
 
@@ -14,7 +16,8 @@ export type ShutdownDeps = {
  * to the exit code. Waiting for NATS stops first, so no consumer can start
  * later; consuming stops next, while the database and NATS are still open, so
  * the message in progress can commit and be acked; a message waiting for the
- * database is naked instead. Also used, with cleanUpAfterFailedStart, after a
+ * database is naked instead. The instance lock is released only after consuming
+ * has stopped, so a rebuild cannot start while a message is processed. Also used, with cleanUpAfterFailedStart, after a
  * failed start: every step skips what was not opened. Each step reads `deps`
  * when it runs, so main.ts passes getters of what is open at that moment.
  */
@@ -24,6 +27,7 @@ export function shutdownSteps(deps: ShutdownDeps) {
     { name: 'consumer', run: async () => deps.consumer?.stop() },
     { name: 'http', run: async () => deps.app?.close() },
     { name: 'nats', run: async () => deps.nats?.close() },
+    { name: 'instance lock', run: async () => deps.lock?.release() },
     { name: 'pool', run: async () => deps.pool?.end() },
   ]
 }

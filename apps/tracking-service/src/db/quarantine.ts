@@ -1,5 +1,6 @@
 import type { QuarantineReason, QuarantineRecord } from '@tt/messaging'
 import type pg from 'pg'
+import { REBUILDING } from './rebuild-state.js'
 
 type Queryable = Pick<pg.Pool | pg.PoolClient, 'query'>
 
@@ -51,30 +52,46 @@ export async function insertQuarantined(db: Queryable, record: QuarantineRecord)
   )
 }
 
-/** The newest quarantined messages first, in ONE statement (one consistent snapshot). */
+type QuarantineRow = {
+  id: string
+  reason: QuarantineReason
+  subject: string
+  stream_sequence: string
+  event_id: string | null
+  shipment_id: string | null
+  details: string
+  raw_message: Buffer
+  detected_at: Date
+}
+
+/**
+ * The newest quarantined messages first, and whether a rebuild is in progress
+ * (ADR-0017 R6), in ONE statement (one consistent snapshot). The statement
+ * returns one row without a message when the list is empty.
+ */
 export async function findQuarantined(
   db: Queryable,
   filter: { reason?: QuarantineReason | undefined; limit: number },
-): Promise<QuarantinedMessage[]> {
-  const { rows } = await db.query<{
-    id: string
-    reason: QuarantineReason
-    subject: string
-    stream_sequence: string
-    event_id: string | null
-    shipment_id: string | null
-    details: string
-    raw_message: Buffer
-    detected_at: Date
-  }>(
-    `SELECT id, reason, subject, stream_sequence, event_id, shipment_id, details, raw_message, detected_at
-       FROM quarantined_events
-      WHERE $1::text IS NULL OR reason = $1
-      ORDER BY detected_at DESC, id DESC
-      LIMIT $2`,
+): Promise<{ rebuilding: boolean; messages: QuarantinedMessage[] }> {
+  const { rows } = await db.query<{ rebuilding: boolean } & (QuarantineRow | { id: null })>(
+    `SELECT r.rebuilding, q.*
+       FROM (SELECT ${REBUILDING} AS rebuilding) r
+       LEFT JOIN LATERAL (
+         SELECT id, reason, subject, stream_sequence, event_id, shipment_id, details, raw_message, detected_at
+           FROM quarantined_events
+          WHERE $1::text IS NULL OR reason = $1
+          ORDER BY detected_at DESC, id DESC
+          LIMIT $2
+       ) q ON true
+      ORDER BY q.detected_at DESC, q.id DESC`,
     [filter.reason ?? null, filter.limit],
   )
-  return rows.map((row) => ({
+  const messages = rows.flatMap((row) => (row.id === null ? [] : [row]))
+  return { rebuilding: rows[0]!.rebuilding, messages: messages.map(toQuarantinedMessage) }
+}
+
+function toQuarantinedMessage(row: QuarantineRow): QuarantinedMessage {
+  return {
     // bigint is read as a string.
     id: Number(row.id),
     reason: row.reason,
@@ -85,5 +102,5 @@ export async function findQuarantined(
     details: row.details,
     rawMessage: row.raw_message,
     detectedAt: row.detected_at,
-  }))
+  }
 }

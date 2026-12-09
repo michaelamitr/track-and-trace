@@ -7,7 +7,9 @@ import { startService as spawnService, stopAllProcesses, type TestProcess } from
 import { LOGISTICS_STREAM, publishEvent, setupNats } from '@tt/messaging'
 import { startNats, type TestNats } from '@tt/messaging/testing'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import pg from 'pg'
 import { MIGRATIONS_DIR } from './db/migrations.js'
+import { INSTANCE_LOCK_KEY, tryInstanceLock } from './instance-lock.js'
 import { parcel, registered, SHIPMENT_ID } from './test-events.js'
 import {
   clearTables,
@@ -107,7 +109,7 @@ describe('startup', () => {
 
       expect(code).toBe(1)
       expect(output).toContain(
-        'Pending migrations: 1795651200000_quarantine-reasons-and-raw-message. Run pnpm db:migrate first.',
+        'Pending migrations: 1796774400000_create-rebuild-state. Run pnpm db:migrate first.',
       )
       expect(output).not.toContain(SERVICE_PASSWORD)
     } finally {
@@ -352,15 +354,147 @@ describe('running service', () => {
   }, 60_000)
 
   it('exits with 1 when its port is taken', async () => {
-    const first = await startReadyService()
-    const { code, output } = await startServiceExpectingFailure({
-      TRACKING_DATABASE_URL: db.serviceUrl,
-      NATS_URL: nats.url,
-      TRACKING_PORT: new URL(first.url).port,
+    // Not a second service: it would fail on the instance lock first.
+    const taken = createServer().listen(0, '127.0.0.1')
+    await once(taken, 'listening')
+    try {
+      const { code, output } = await startServiceExpectingFailure({
+        TRACKING_DATABASE_URL: db.serviceUrl,
+        NATS_URL: nats.url,
+        TRACKING_PORT: String((taken.address() as AddressInfo).port),
+      })
+
+      expect(code).toBe(1)
+      expect(output).toContain('startup failed')
+      expect(output).toContain('EADDRINUSE')
+    } finally {
+      taken.close()
+    }
+  })
+
+  it('GET /metrics returns the consumer backlog, and consumer null within about a second when NATS is down', async () => {
+    const service = await startReadyService()
+    const { seq } = await publishEvent(nats.js, registered('2026-10-28T08:00:00Z'))
+    await vi.waitFor(async () => expect((await consumerInfo()).ack_floor.stream_seq).toBe(seq), { timeout: 10_000 })
+
+    const up = await fetch(`${service.url}/metrics`)
+    expect(up.status).toBe(200)
+    expect(await up.json()).toEqual({
+      rebuilding: false,
+      consumer: { name: 'tracking', pending: 0, ackPending: 0, redelivered: 0 },
     })
-    first.child.kill('SIGKILL')
+
+    await nats.stopServer()
+    try {
+      const started = Date.now()
+      const down = await fetch(`${service.url}/metrics`)
+      expect(down.status).toBe(200)
+      expect(await down.json()).toEqual({ rebuilding: false, consumer: null })
+      expect(Date.now() - started).toBeLessThan(2_000)
+    } finally {
+      await nats.startServer()
+    }
+  }, 60_000)
+
+  it('GET /metrics answers 200 with rebuilding null and the consumer backlog while the database is down', async () => {
+    const service = await startReadyService()
+    await db.postgres.stopServer()
+    try {
+      // Not processed while the database is down: pending, or taken by a pull that was already waiting.
+      await publishEvent(nats.js, registered('2026-10-28T08:00:00Z'))
+
+      const res = await fetch(`${service.url}/metrics`)
+
+      expect(res.status).toBe(200)
+      const body = await res.json()
+      expect(body).toMatchObject({ rebuilding: null, consumer: { name: 'tracking' } })
+      expect(body.consumer.pending + body.consumer.ackPending).toBe(1)
+    } finally {
+      await db.postgres.startServer()
+    }
+
+    await vi.waitFor(async () => expect((await (await fetch(`${service.url}/metrics`)).json()).rebuilding).toBe(false), {
+      timeout: 10_000,
+    })
+  }, 60_000)
+})
+
+describe('instance lock (ADR-0017 R2)', () => {
+  let admin: pg.Pool
+  let other: pg.Client | null = null
+
+  beforeAll(() => {
+    admin = new pg.Pool({ connectionString: db.postgres.url('postgres', 'tracking_db') })
+    admin.on('error', () => {})
+  })
+
+  afterAll(async () => {
+    await admin?.end()
+  })
+
+  afterEach(async () => {
+    await other?.end()
+    other = null
+  })
+
+  async function holderPid(): Promise<number | undefined> {
+    const { rows } = await admin.query<{ pid: number }>(
+      `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND granted`,
+      [INSTANCE_LOCK_KEY],
+    )
+    return rows[0]?.pid
+  }
+
+  it('fails to start while a rebuild holds the lock', async () => {
+    await setupNats(nats.jsm)
+    other = await tryInstanceLock(db.ownerUrl)
+    expect(other).not.toBeNull()
+
+    const { code, output } = await startServiceExpectingFailure({ TRACKING_DATABASE_URL: db.serviceUrl, NATS_URL: nats.url })
 
     expect(code).toBe(1)
-    expect(output).toContain('startup failed')
+    expect(output).toContain('"level":60')
+    expect(output).toContain('Tracking is already running or a rebuild is in progress')
+    // Before HTTP and NATS.
+    expect(output).not.toContain('Server listening')
+    expect(output).not.toContain('NATS connected')
   })
+
+  it('a second instance fails to start', async () => {
+    await startReadyService()
+
+    const { code, output } = await startServiceExpectingFailure({ TRACKING_DATABASE_URL: db.serviceUrl, NATS_URL: nats.url })
+
+    expect(code).toBe(1)
+    expect(output).toContain('Tracking is already running or a rebuild is in progress')
+  })
+
+  it('takes the lock again after its connection is lost and goes on consuming', async () => {
+    const service = await startReadyService()
+    await admin.query('SELECT pg_terminate_backend($1)', [await holderPid()])
+
+    await vi.waitFor(() => expect(service.output()).toContain('instance lock taken again, consuming resumed'), {
+      timeout: 10_000,
+    })
+    expect(service.output()).toContain('instance lock connection lost, consuming paused')
+    const { seq } = await publishEvent(nats.js, registered('2026-10-28T08:00:00Z'))
+    await vi.waitFor(async () => expect((await consumerInfo()).ack_floor.stream_seq).toBe(seq), { timeout: 10_000 })
+    expect(service.child.exitCode).toBeNull()
+  }, 30_000)
+
+  it('exits with 1 when another process took the lock while its connection was lost', async () => {
+    const service = await startReadyService()
+    await admin.query('SELECT pg_terminate_backend($1)', [await holderPid()])
+    await vi.waitFor(
+      async () => {
+        other = await tryInstanceLock(db.ownerUrl)
+        expect(other).not.toBeNull()
+      },
+      { interval: 5 },
+    )
+
+    expect((await service.exited).code).toBe(1)
+    expect(service.output()).toMatch(/"level":60.*Tracking is already running or a rebuild is in progress/)
+    expect(service.output()).toContain('shutdown complete')
+  }, 30_000)
 })

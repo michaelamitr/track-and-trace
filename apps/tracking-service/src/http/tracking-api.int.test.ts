@@ -7,9 +7,16 @@ import type { FastifyInstance } from 'fastify'
 import type pg from 'pg'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createListQuarantine } from '../application/quarantine.js'
-import { createGetAnomalies, createGetHistory, createGetTracking } from '../application/read-tracking.js'
+import {
+  createGetAnomalies,
+  createGetHistory,
+  createGetTracking,
+  createIsRebuilding,
+} from '../application/read-tracking.js'
 import { startTrackingConsumer } from '../consumer.js'
+import { insertRebuildMarker } from '../db/rebuild-state.js'
 import { createHealthChecks } from '../health.js'
+import { createGetMetrics } from '../metrics.js'
 import { parcel, registered, SHIPMENT_ID } from '../test-events.js'
 import {
   clearTables,
@@ -44,6 +51,7 @@ function buildTestApp(pool: pg.Pool): Promise<FastifyInstance> {
     getHistory: createGetHistory({ pool }),
     getAnomalies: createGetAnomalies({ pool }),
     listQuarantine: createListQuarantine({ pool }),
+    getMetrics: createGetMetrics({ isRebuilding: createIsRebuilding({ pool }), nc: () => nats.nc }),
     checks: createHealthChecks({ pool, nc: () => nats.nc }),
     logger: false,
   })
@@ -146,6 +154,7 @@ describe('a full journey', () => {
       lastEventAt: '2026-10-28T14:00:00.250Z',
       deliveredAt: '2026-10-28T14:00:00.250Z',
       updatedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/),
+      rebuilding: false,
     })
     // Processing time, not business time.
     expect(Date.parse(tracking.updatedAt)).toBeGreaterThan(before - 60_000)
@@ -198,9 +207,15 @@ describe('a full journey', () => {
           facilityId: 'DOOR-BRNO',
         },
       ],
+      rebuilding: false,
     })
 
-    expect(await getOk('/anomalies')).toEqual({ shipmentId: SHIPMENT_ID, afterDelivery: [], conflicts: [] })
+    expect(await getOk('/anomalies')).toEqual({
+      shipmentId: SHIPMENT_ID,
+      afterDelivery: [],
+      conflicts: [],
+      rebuilding: false,
+    })
   })
 
   it('returns a REGISTERED shipment without location and delivery', async () => {
@@ -322,7 +337,12 @@ describe('anomalies after delivery', () => {
     await processAll([...Object.values(journey()), anomalyAfterDelivery(), registration])
 
     expect(await historyIds(OTHER_SHIPMENT_ID)).toEqual([registration.eventId])
-    expect(await getOk('/anomalies', OTHER_SHIPMENT_ID)).toEqual({ ...other, afterDelivery: [], conflicts: [] })
+    expect(await getOk('/anomalies', OTHER_SHIPMENT_ID)).toEqual({
+      ...other,
+      afterDelivery: [],
+      conflicts: [],
+      rebuilding: false,
+    })
   })
 })
 
@@ -373,7 +393,7 @@ describe('AC-12: conflicts', () => {
       },
     ]
     for (const shipmentId of [SHIPMENT_ID, OTHER_SHIPMENT_ID]) {
-      expect(await getOk('/anomalies', shipmentId)).toEqual({ shipmentId, afterDelivery: [], conflicts })
+      expect(await getOk('/anomalies', shipmentId)).toEqual({ shipmentId, afterDelivery: [], conflicts, rebuilding: false })
     }
     // Only the kept copy is in a history.
     expect(await historyIds()).toEqual([registration.eventId, atHub.eventId])
@@ -470,4 +490,116 @@ describe('database stopped', () => {
       await ownDb.stop()
     }
   }, 60_000)
+})
+
+describe('during a rebuild (ADR-0017 R6)', () => {
+  const ENDPOINTS = ['/tracking/{id}', '/tracking/{id}/history', '/tracking/{id}/anomalies', '/quarantine']
+  const url = (endpoint: string, shipmentId = SHIPMENT_ID) => endpoint.replace('{id}', shipmentId)
+  const inject = (endpoint: string, shipmentId?: string) => app.inject({ method: 'GET', url: url(endpoint, shipmentId) })
+
+  it.each(ENDPOINTS)('%s says rebuilding false without the marker and true with it', async (endpoint) => {
+    await processAll([journey().registration])
+
+    const before = await inject(endpoint)
+    expect(before.statusCode).toBe(200)
+    expect(before.json().rebuilding).toBe(false)
+
+    await insertRebuildMarker(db.owner)
+    const during = await inject(endpoint)
+    expect(during.statusCode).toBe(200)
+    expect(during.json().rebuilding).toBe(true)
+    expect({ ...during.json(), rebuilding: false }).toEqual(before.json())
+  })
+
+  it.each(SUFFIXES)('GET /tracking/:shipmentId%s answers 503 REBUILD_IN_PROGRESS with Retry-After 5 for an unknown shipment', async (suffix) => {
+    expect((await get(suffix)).statusCode).toBe(404)
+
+    await insertRebuildMarker(db.owner)
+    const res = await get(suffix)
+
+    expect(res.statusCode).toBe(503)
+    expect(res.headers['retry-after']).toBe('5')
+    expect(res.json()).toEqual({
+      error: {
+        code: 'REBUILD_IN_PROGRESS',
+        message: `Shipment ${SHIPMENT_ID} is not known yet: a rebuild is in progress. Retry later.`,
+      },
+    })
+  })
+
+  it.each(ENDPOINTS)('%s reads the flag in the same snapshot as the data', async (endpoint) => {
+    await processAll([journey().registration])
+    await db.owner.query(
+      `INSERT INTO quarantined_events (reason, subject, stream_sequence, raw_message, details)
+       VALUES ('INVALID', 'logistics.parcel.accepted.v1', 99, '\\x7b', 'Not JSON')`,
+    )
+    const writer = await db.owner.connect()
+    try {
+      await writer.query('BEGIN')
+      await writer.query('LOCK TABLE rebuild_state IN ACCESS EXCLUSIVE MODE')
+      const reading = inject(endpoint)
+      await vi.waitFor(async () => {
+        const { rows } = await db.owner.query(
+          `SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'rebuild_state'::regclass`,
+        )
+        expect(rows).toHaveLength(1)
+      })
+      // Step 6 of the rebuild: the tables are emptied and the marker set in one transaction.
+      await writer.query(
+        'TRUNCATE received_messages, shipment_tracking, tracking_history, tracking_conflicts, quarantined_events',
+      )
+      await writer.query('INSERT INTO rebuild_state (started_at) VALUES (now())')
+      await writer.query('COMMIT')
+
+      const res = await reading
+      if (endpoint === '/quarantine') {
+        expect(res.json()).toEqual({ messages: [], rebuilding: true })
+      } else {
+        expect(res.statusCode).toBe(503)
+        expect(res.json().error.code).toBe('REBUILD_IN_PROGRESS')
+      }
+    } finally {
+      await writer.query('ROLLBACK')
+      writer.release()
+    }
+  })
+})
+
+describe('GET /metrics (ADR-0017 R7)', () => {
+  it('returns rebuilding and the backlog of the "tracking" consumer', async () => {
+    await processAll([journey().registration])
+    await consumer?.stop()
+    consumer = undefined
+    await publish(nats, journey().accepted, journey().atHub)
+
+    const res = await app.inject({ method: 'GET', url: '/metrics' })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({
+      rebuilding: false,
+      consumer: { name: 'tracking', pending: 2, ackPending: 0, redelivered: 0 },
+    })
+
+    await insertRebuildMarker(db.owner)
+    expect((await app.inject({ method: 'GET', url: '/metrics' })).json()).toMatchObject({ rebuilding: true })
+  })
+
+  it('returns consumer null without a NATS connection', async () => {
+    const noNats = await buildApp({
+      getTracking: createGetTracking({ pool: readPool }),
+      getHistory: createGetHistory({ pool: readPool }),
+      getAnomalies: createGetAnomalies({ pool: readPool }),
+      listQuarantine: createListQuarantine({ pool: readPool }),
+      getMetrics: createGetMetrics({ isRebuilding: createIsRebuilding({ pool: readPool }), nc: () => undefined }),
+      checks: createHealthChecks({ pool: readPool, nc: () => undefined }),
+      logger: false,
+    })
+    try {
+      const res = await noNats.inject({ method: 'GET', url: '/metrics' })
+      expect(res.statusCode).toBe(200)
+      expect(res.json()).toEqual({ rebuilding: false, consumer: null })
+    } finally {
+      await noNats.close()
+    }
+  })
 })

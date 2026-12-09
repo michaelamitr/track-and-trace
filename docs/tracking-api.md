@@ -36,6 +36,7 @@ The same for all three read endpoints:
   are dropped.
 - A response is one consistent snapshot of the read model (a single SQL statement); it never mixes
   rows from before and after a message was processed. Two requests can see different snapshots.
+- Every `200` has `rebuilding` (see [During a rebuild](#during-a-rebuild)).
 
 ## GET /tracking/:shipmentId
 
@@ -51,7 +52,8 @@ Response body for `200`:
   "lastLocation": "DEPOT-BRNO",
   "lastEventAt": "2026-10-28T09:30:00.000Z",
   "deliveredAt": null,
-  "updatedAt": "2026-10-28T09:31:13.204Z"
+  "updatedAt": "2026-10-28T09:31:13.204Z",
+  "rebuilding": false
 }
 ```
 
@@ -64,6 +66,7 @@ Response body for `200`:
 | `lastEventAt` | ISO 8601, UTC | `occurredAt` of the event that determined the status. Business time. |
 | `deliveredAt` | ISO 8601, UTC \| `null` | `occurredAt` of the first `DELIVERED`. `null` before delivery. |
 | `updatedAt` | ISO 8601, UTC | When Tracking last processed a message for this shipment. Processing time. |
+| `rebuilding` | boolean | `true` while a rebuild has not finished: the data may be incomplete. Also in the history, the anomalies and `GET /quarantine`. |
 
 The fields `status` to `deliveredAt` are the output of `project()`
 ([tracking-projection.md](tracking-projection.md#output-of-project)).
@@ -109,7 +112,8 @@ Response body for `200`:
       "facilityId": "DEPOT-BRNO",
       "isAnomaly": false
     }
-  ]
+  ],
+  "rebuilding": false
 }
 ```
 
@@ -152,7 +156,8 @@ Response body for `200`:
       "receivedAt": "2026-10-28T10:02:41.918Z",
       "differingFields": ["data.scannerId"]
     }
-  ]
+  ],
+  "rebuilding": false
 }
 ```
 
@@ -190,6 +195,7 @@ The same for all three read endpoints.
 | `200` | | The shipment is known. |
 | `400` | `VALIDATION_ERROR` | `shipmentId` is not a UUID. |
 | `404` | `NOT_FOUND` | The shipment is not known: no `shipment.registered` has been processed for it, even if scans exist. |
+| `503` | `REBUILD_IN_PROGRESS` | The shipment is not known **and** a rebuild is in progress: it may only not be replayed yet. Header `Retry-After: 5`. |
 | `503` | `DEPENDENCY_UNAVAILABLE` | The database is unavailable or a statement hit its time limit ([ADR-0015](adr/0015-consumer-failure-handling.md)). Retry later. |
 | `500` | `INTERNAL_ERROR` | Unexpected error. Retry later. |
 
@@ -227,7 +233,8 @@ Response body for `200`:
       "rawMessage": "{\"eventId\":\"c1a7f0de-9b1e-4c55-8f0e-2d6b7a3e4f10\",\"shipmentId\":\"unknown\", …}",
       "detectedAt": "2026-11-25T10:14:02.317Z"
     }
-  ]
+  ],
+  "rebuilding": false
 }
 ```
 
@@ -244,7 +251,8 @@ Response body for `200`:
 | `detectedAt` | ISO 8601, UTC | When Tracking wrote the message to the quarantine. Processing time. |
 
 `messages` is empty when there is nothing to report. A message that is still being retried is not
-listed yet.
+listed yet. A rebuild empties the quarantine; the replay quarantines again what still cannot be
+processed ([ADR-0017](adr/0017-tracking-rebuild-by-event-replay.md)).
 
 | Status | `error.code` | Meaning |
 |---|---|---|
@@ -254,6 +262,54 @@ listed yet.
 | `500` | `INTERNAL_ERROR` | Unexpected error. Retry later. |
 
 The error body is the same as for the read endpoints.
+
+## During a rebuild
+
+`pnpm tracking:rebuild` empties `tracking_db` and lets Tracking replay the stream
+([ADR-0017](adr/0017-tracking-rebuild-by-event-replay.md), [RUNBOOK](../RUNBOOK.md#rebuilding-tracking-event-replay)).
+Until Tracking has caught up with the stream:
+
+- every `200` of the three read endpoints and of `GET /quarantine` has `"rebuilding": true`; it is
+  read in the same SQL statement as the data. The data may be incomplete: a shipment can have an
+  older status or a shorter history than it will have;
+- an unknown shipment answers `503` `REBUILD_IN_PROGRESS` with `Retry-After: 5` instead of `404`,
+  because it may only not be replayed yet;
+- `GET /health/ready` is unchanged.
+
+While the rebuild resets the database (before the replay starts), Tracking is stopped and does not
+answer at all.
+
+## GET /metrics (operational)
+
+Operational values for operators ([ADR-0017](adr/0017-tracking-rebuild-by-event-replay.md),
+assignment 15.2), no authentication (MVP). New fields may be added; none are removed.
+
+```json
+{
+  "rebuilding": false,
+  "consumer": { "name": "tracking", "pending": 0, "ackPending": 0, "redelivered": 0 }
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `rebuilding` | boolean \| `null` | A rebuild has not finished. `null` when the marker cannot be read: the database is unavailable or does not answer within its time limit. |
+| `consumer` | object \| `null` | The durable consumer `tracking`, asked from NATS at request time with a 1-second limit. `null` when NATS is not connected or does not answer. |
+| `consumer.pending` | integer | Messages not yet delivered to Tracking (`num_pending`): the backlog. |
+| `consumer.ackPending` | integer | Delivered, not yet acked (`num_ack_pending`): in progress or waiting for a retry. |
+| `consumer.redelivered` | integer | Messages delivered more than once and not acked yet (`num_redelivered`). |
+
+| Status | `error.code` | Meaning |
+|---|---|---|
+| `200` | | The values, also when the database or NATS does not answer: the backlog matters most during a database outage. |
+| `500` | `INTERNAL_ERROR` | Unexpected error. |
+
+Unlike the other endpoints, `GET /metrics` never answers `503`: without the database `rebuilding`
+is `null`, without NATS `consumer` is `null`. A database that does not answer at all delays the
+response by up to the pool's time limits (connection 5 s, statement 5 s).
+
+The lag is per consumer, not per shipment, and is almost never 0 in normal operation, so it is not
+part of the read responses.
 
 ## Health
 
@@ -286,6 +342,11 @@ consumer's `max_deliver` or `ack_wait` differ from the declared config ("Run
 `pnpm nats:setup` first."). HTTP starts before NATS: if NATS is unreachable, the service waits for
 it without a limit, serves reads meanwhile and starts consuming once NATS is connected and the
 stream and consumer are verified ([ADR-0016](adr/0016-compose-and-service-containers.md)).
+After the migration check and before HTTP, the service takes an advisory lock in Postgres on a
+connection of its own; if another instance or a rebuild holds it, the start fails with "Tracking is
+already running or a rebuild is in progress". If that connection is lost, the service stops taking
+messages until it has the lock again; if another process took it meanwhile, it shuts down with exit
+code 1 ([ADR-0017](adr/0017-tracking-rebuild-by-event-replay.md)).
 On `SIGINT` or `SIGTERM` (also while waiting for NATS) it first stops consuming and lets the
 message in progress finish (a message waiting for the database is naked instead, so it is delivered again
 after the restart), then closes HTTP, NATS (if NATS is unavailable, the connection is closed
@@ -318,9 +379,20 @@ these lines, each with `streamSequence`, `subject` and `deliveryCount`:
 | warn | `invalid message quarantined` | Not JSON or not a valid event; in the quarantine as `INVALID` and acked. |
 | info | `stopping: message not finished, naked` | Shutdown while the message waited; it is delivered again after the restart. |
 
+Instance lock and rebuild ([ADR-0017](adr/0017-tracking-rebuild-by-event-replay.md)):
+
+| Level | `msg` | Meaning |
+|---|---|---|
+| warn | `instance lock connection lost, consuming paused` | The lock's connection to Postgres ended; no messages are taken. |
+| warn | `taking the instance lock again failed, will retry` | Postgres does not answer yet; retried in `retryInMs` (1 s doubling to 30 s). |
+| info | `instance lock taken again, consuming resumed` | Back to normal. |
+| fatal | `Tracking is already running or a rebuild is in progress` | At startup, or after the lock was lost and another process took it; the service exits with 1. |
+| info | `rebuild finished: caught up with the stream` | The consumer had nothing pending, and Tracking deleted the rebuild marker. |
+
 ## Simplifications (MVP)
 
 - Lookup by `shipmentId` only; no lookup by `trackingNumber`.
 - No authentication: anyone who knows a `shipmentId` can read its tracking.
 - One instance: messages are processed one at a time by a single instance
-  ([ADR-0014](adr/0014-tracking-stores-every-message.md)).
+  ([ADR-0014](adr/0014-tracking-stores-every-message.md)), enforced by an advisory lock
+  ([ADR-0017](adr/0017-tracking-rebuild-by-event-replay.md)).

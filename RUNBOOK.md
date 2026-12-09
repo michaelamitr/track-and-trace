@@ -107,6 +107,19 @@ planned; until then their backlog only grows.
 | Unprocessed grows, the service restarts again and again, or the log stops at one message | One message ends the process or never finishes. It does not reach the quarantine (ADR-0015, remaining risk); find its stream sequence just above the floor and fix the cause. |
 | Unprocessed falls, floor moves | The consumer is catching up. |
 
+Without the NATS CLI, Tracking shows the same numbers for its consumer
+([tracking-api.md](docs/tracking-api.md#get-metrics-operational)):
+
+```sh
+curl http://127.0.0.1:3003/metrics
+# {"rebuilding":false,"consumer":{"name":"tracking","pending":0,"ackPending":0,"redelivered":0}}
+```
+
+`pending` is Unprocessed Messages, `ackPending` the messages delivered and not acked yet,
+`redelivered` Redelivered Messages. `consumer` is `null` when Tracking is not connected to NATS or
+NATS does not answer within 1 second. During a database outage the endpoint still answers, with
+`"rebuilding": null`.
+
 ## Investigating quarantined messages
 
 ```sh
@@ -185,6 +198,66 @@ Do not publish an invalid message unchanged; it returns to the quarantine.
      ([ADR-0007](docs/adr/0007-idempotent-shipment-registration.md)), so publish the corrected
      message by hand, as in step 3 above.
 4. Check the result as in steps 4 and 5 above.
+
+## Rebuilding Tracking (event replay)
+
+`pnpm tracking:rebuild` rebuilds `tracking_db` from the stream
+([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md)): when the database was lost (AC-05),
+or to check that the read model is what a replay gives. It runs on the host and uses
+`TRACKING_MIGRATIONS_DATABASE_URL` and `NATS_URL` from `.env`; Postgres and NATS must be running.
+
+**Before you start.** The rebuild empties the quarantine. If you still need its rows, export them:
+
+```sh
+curl 'http://127.0.0.1:3003/quarantine?limit=200' > quarantine-before-rebuild.json
+```
+
+**Compose mode** (the whole system runs in compose):
+
+```sh
+pnpm tracking:rebuild                 # stops and starts tracking-service itself
+pnpm tracking:rebuild --timeout 600   # a long stream
+```
+
+**Development mode** (`pnpm dev:tracking`): stop Tracking (Ctrl+C) first, then
+
+```sh
+pnpm tracking:rebuild --no-compose
+```
+
+and start `pnpm dev:tracking` again when the command prints "Start Tracking now".
+
+What it does: stops Tracking (compose mode), takes Tracking's lock, takes a snapshot of the read
+model, recreates the consumer `tracking`, empties the tables and sets the rebuild marker in one
+transaction, releases the lock, starts Tracking (compose mode), waits until Tracking has caught up
+with the stream, and compares. While it waits it prints the consumer's pending messages every 2 s.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done: "identical: N shipments, M history entries, K conflicts", or nothing to compare (the read model was empty, or a previous rebuild had not finished). |
+| 1 | A step failed, the timeout passed, or the rebuilt read model differs (up to 10 differences are printed). |
+| 2 | Refused: Tracking is still running (it holds the lock). Stop it and run the command again. |
+
+These are the codes the CLI itself returns; through `pnpm tracking:rebuild` every failure is exit
+code 1, because pnpm reports any failed nested script as 1, and the printed message tells which
+case it was.
+
+The counts of `received_messages` and of quarantine rows are printed before → after for
+information; they may differ, for example when a `PROCESSING_FAILED` message is processed after a
+code fix. During the replay the reads answer with `"rebuilding": true`
+([tracking-api.md](docs/tracking-api.md#during-a-rebuild)).
+
+**After a failure, run it again: a rerun is safe.** A failure before the tables are emptied leaves
+the old data (in compose mode `tracking-service` stays stopped until the rerun, or
+`docker compose start tracking-service`). A failure after that leaves the marker, so the rerun
+knows that the read model may be incomplete and skips the comparison.
+
+**Timeout.** The replay may still be running: check `docker compose logs tracking-service` (or the
+`pnpm dev:tracking` terminal) and `GET /metrics` (`rebuilding`, `consumer.pending`). If it is
+running, it finishes by itself, and `rebuilding` turns `false`; the comparison is lost, because the
+snapshot was only in memory. If Tracking is not running, start it. A message naked for a later
+delivery (ADR-0015 rule 3) is not counted as pending, so it can reach the quarantine shortly after
+the rebuild reported "done".
 
 ## Shipments waiting for registration
 

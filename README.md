@@ -56,6 +56,16 @@ pnpm db:migrate
 pnpm dev:shipment       # and/or dev:scan-ingestion, dev:tracking
 ```
 
+Rebuild Tracking's database from the stream (event replay, AC-05):
+
+```sh
+pnpm tracking:rebuild                # compose mode: stops and starts tracking-service itself
+pnpm tracking:rebuild --no-compose   # development mode: stop pnpm dev:tracking first
+```
+
+It empties `tracking_db` (also the quarantine), lets Tracking replay the stream and compares the
+result with the old read model. Details and exit codes: [RUNBOOK.md](RUNBOOK.md#rebuilding-tracking-event-replay).
+
 Do not run both modes at the same time: they use the same ports (3001–3003). Stop the service
 containers first with `docker compose stop shipment-service scan-ingestion-service tracking-service`.
 
@@ -113,6 +123,17 @@ history (time, status, facility) and anomaly counts, and a ✓ or ✗ for each e
 
 The exit code is 1 if any expectation fails, the timeout passes, or a registration or scan was
 not accepted.
+
+**"Lost database" demo (AC-05).** After `pnpm demo`, rebuild Tracking from the stream:
+
+```sh
+pnpm demo
+pnpm tracking:rebuild
+```
+
+The rebuild empties `tracking_db`, Tracking replays every event of the stream, and the comparison
+prints `identical: N shipments, M history entries, K conflicts`: the same read model as before,
+including the duplicate, out-of-order and late scans.
 
 ## Tests
 

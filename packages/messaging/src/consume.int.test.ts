@@ -8,7 +8,7 @@ import {
   type MessageMetadata,
   type QuarantineRecord,
 } from './consume.js'
-import { ensureConsumer, type ConsumerName } from './consumers.js'
+import { ensureConsumer, resetConsumer, type ConsumerName } from './consumers.js'
 import { publishEvent } from './publish.js'
 import { ensureStream, LOGISTICS_STREAM } from './stream.js'
 import { parcelAccepted, parcelDelivered, shipmentRegistered } from './test-fixtures.js'
@@ -133,8 +133,8 @@ describe('consumeEvents', () => {
     expect(calls).toEqual([event.eventId, event.eventId])
     // The redelivery is the same message: same stream sequence, higher delivery count.
     expect(metadata).toEqual([
-      { streamSequence: seq, subject: 'logistics.parcel.delivered.v1', deliveryCount: 1 },
-      { streamSequence: seq, subject: 'logistics.parcel.delivered.v1', deliveryCount: 2 },
+      { streamSequence: seq, subject: 'logistics.parcel.delivered.v1', deliveryCount: 1, pending: 0 },
+      { streamSequence: seq, subject: 'logistics.parcel.delivered.v1', deliveryCount: 2, pending: 0 },
     ])
     expect(settled.ack_floor.stream_seq).toBe(1)
     expect(settled.delivered.consumer_seq).toBe(2)
@@ -239,5 +239,53 @@ describe('consumeEvents', () => {
     await waitUntilSettled('tracking', () => second.received.length >= 2)
     expect(second.received.map((e) => e.eventId)).toEqual(whileStopped.map((e) => e.eventId))
     expect(first.received).toHaveLength(1)
+  })
+
+  it('passes the number of messages still pending, and calls onIdle once the last one is acked', async () => {
+    await ensureConsumer(nats.jsm, 'tracking')
+    const events = [shipmentRegistered(), parcelAccepted(), parcelDelivered()]
+    for (const event of events) await publishEvent(nats.js, event)
+    const order: string[] = []
+    const pending: number[] = []
+    await consume(
+      'tracking',
+      async (_event, meta) => {
+        order.push(`message ${meta.streamSequence}`)
+        pending.push(meta.pending)
+      },
+      { onIdle: () => void order.push('idle') },
+    )
+
+    await waitUntilSettled('tracking', () => order.includes('idle'))
+    expect(pending).toEqual([2, 1, 0])
+    expect(order.slice(0, 4)).toEqual(['message 1', 'message 2', 'message 3', 'idle'])
+  })
+
+  it('resetConsumer makes the durable deliver the whole stream again, with the declared config', async () => {
+    await ensureConsumer(nats.jsm, 'tracking')
+    const first = recorder()
+    const handle = await consumeEvents(nats.js, 'tracking', consumeOptions(first.handler))
+    const events = [shipmentRegistered(), parcelAccepted()]
+    for (const event of events) await publishEvent(nats.js, event)
+    await waitUntilSettled('tracking', () => first.received.length >= 2)
+    await handle.stop()
+
+    const reset = await resetConsumer(nats.jsm, 'tracking')
+    expect(reset.num_pending).toBe(2)
+    expect(reset.config.durable_name).toBe('tracking')
+    expect(reset.config.max_deliver).toBe(-1)
+
+    const second = recorder()
+    await consume('tracking', second.handler)
+    await waitUntilSettled('tracking', () => second.received.length >= 2)
+    expect(second.received.map((e) => e.eventId)).toEqual(events.map((e) => e.eventId))
+  })
+
+  it('resetConsumer creates a missing consumer', async () => {
+    await publishEvent(nats.js, shipmentRegistered())
+
+    const reset = await resetConsumer(nats.jsm, 'tracking')
+
+    expect(reset.num_pending).toBe(1)
   })
 })

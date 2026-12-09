@@ -6,9 +6,11 @@ import { findQuarantined, insertQuarantined, type QuarantinedMessage } from '../
 /** Writes to quarantined_events; passed to consumeEvents, which retries every failure. */
 export type Quarantine = (record: QuarantineRecord) => Promise<void>
 
-export type ListQuarantine = (filter: { reason?: QuarantineReason | undefined; limit: number }) => Promise<
-  QuarantinedMessage[]
->
+/** The newest quarantined messages, and whether a rebuild is in progress in the same snapshot (ADR-0017 R6). */
+export type ListQuarantine = (filter: { reason?: QuarantineReason | undefined; limit: number }) => Promise<{
+  rebuilding: boolean
+  messages: QuarantinedMessage[]
+}>
 
 export function createQuarantine(deps: { pool: pg.Pool }): Quarantine {
   return async function quarantine(record) {

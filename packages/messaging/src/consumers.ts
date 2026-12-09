@@ -58,3 +58,18 @@ export async function ensureConsumer(
   }
   return jsm.consumers.update(LOGISTICS_STREAM.name, name, config)
 }
+
+/**
+ * Deletes the durable consumer and creates it again with the declared config,
+ * so it delivers the whole stream from the start (deliver policy All). A
+ * missing consumer is created. Nothing may consume with it meanwhile; used by
+ * a rebuild by event replay (ADR-0017).
+ */
+export async function resetConsumer(jsm: JetStreamManager, name: ConsumerName): Promise<ConsumerInfo> {
+  try {
+    await jsm.consumers.delete(LOGISTICS_STREAM.name, name)
+  } catch (err) {
+    if (!isApiError(err, JetStreamApiCodes.ConsumerNotFound)) throw err
+  }
+  return ensureConsumer(jsm, name)
+}

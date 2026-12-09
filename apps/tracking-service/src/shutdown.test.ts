@@ -4,7 +4,7 @@ import { shutdown } from './shutdown.js'
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 
 describe('shutdown', () => {
-  it('stops waiting for NATS, then consuming and waits for it, then closes HTTP, NATS and the pool; exit code 0', async () => {
+  it('stops waiting for NATS, then consuming and waits for it, then closes HTTP, NATS, the lock and the pool; exit code 0', async () => {
     const order: string[] = []
     const step = (name: string) => async () => {
       order.push(`${name} started`)
@@ -17,6 +17,7 @@ describe('shutdown', () => {
         nats: { stopWaiting: step('nats startup'), close: step('nats') },
         consumer: { stop: step('consumer') },
         app: { close: step('http') },
+        lock: { release: step('lock') },
         pool: { end: step('pool') },
       },
       log,
@@ -32,6 +33,8 @@ describe('shutdown', () => {
       'http done',
       'nats started',
       'nats done',
+      'lock started',
+      'lock done',
       'pool started',
       'pool done',
     ])

@@ -16,11 +16,11 @@ const SUBJECT = 'logistics.parcel.delivered.v1'
 /** What happened to a message and the quarantine, in order. */
 let calls: string[]
 
-function fakeMsg(body: string | Uint8Array, { deliveryCount = 1, streamSequence = 42 } = {}) {
+function fakeMsg(body: string | Uint8Array, { deliveryCount = 1, streamSequence = 42, pending = 0 } = {}) {
   const msg = {
     subject: SUBJECT,
     data: typeof body === 'string' ? new TextEncoder().encode(body) : body,
-    info: { streamSequence, deliveryCount },
+    info: { streamSequence, deliveryCount, pending },
     ack: vi.fn(() => void calls.push('ack')),
     nak: vi.fn((delay?: number) => void calls.push(delay === undefined ? 'nak' : `nak ${delay}`)),
     term: vi.fn(() => void calls.push('term')),
@@ -76,12 +76,13 @@ describe('a valid message', () => {
     const event = parcelDelivered()
     const opts = options()
 
-    await handleMessage(fakeMsg(JSON.stringify(event), { deliveryCount: 3 }), opts)
+    await handleMessage(fakeMsg(JSON.stringify(event), { deliveryCount: 3, pending: 7 }), opts)
 
     expect(opts.handler).toHaveBeenCalledExactlyOnceWith(event, {
       streamSequence: 42,
       subject: SUBJECT,
       deliveryCount: 3,
+      pending: 7,
     })
   })
 })
@@ -310,7 +311,8 @@ describe('toStorableText', () => {
 
 /** A consumer whose fetch() delivers pushed messages, one per pull, as NATS does with max_messages 1. */
 function fakeConsumer() {
-  const queue: JsMsg[] = []
+  // null: one pull that ends without a message.
+  const queue: (JsMsg | null)[] = []
   let waiting: ((msg: JsMsg | null) => void) | undefined
   const fetches: unknown[] = []
   const consumer = {
@@ -321,7 +323,8 @@ function fakeConsumer() {
           waiting?.(null)
         },
         async *[Symbol.asyncIterator]() {
-          const msg = queue.shift() ?? (await new Promise<JsMsg | null>((resolve) => (waiting = resolve)))
+          const msg =
+            queue.length > 0 ? queue.shift() : await new Promise<JsMsg | null>((resolve) => (waiting = resolve))
           waiting = undefined
           if (msg) yield msg
         },
@@ -332,7 +335,7 @@ function fakeConsumer() {
   return {
     js,
     fetches,
-    push(msg: JsMsg) {
+    push(msg: JsMsg | null) {
       if (waiting) waiting(msg)
       else queue.push(msg)
     },
@@ -452,5 +455,118 @@ describe('consumeEvents', () => {
     await handle.stop()
 
     expect(nats.fetches).toHaveLength(1)
+  })
+
+  describe('beforeFetch (a gate before every fetch)', () => {
+    it('takes no message until it resolves, then fetches as usual', async () => {
+      const nats = fakeConsumer()
+      let open!: () => void
+      const gate = new Promise<void>((resolve) => (open = resolve))
+      const beforeFetch = vi.fn(() => gate)
+      const opts = options({ beforeFetch })
+      const msg = fakeMsg(validBody())
+      nats.push(msg)
+
+      handle = await consumeEvents(nats.js, 'tracking', opts)
+      await vi.waitFor(() => expect(beforeFetch).toHaveBeenCalledOnce())
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(nats.fetches).toHaveLength(0)
+
+      open()
+      await vi.waitFor(() => expect(msg.ack).toHaveBeenCalledOnce())
+      // Awaited again before the next fetch.
+      await vi.waitFor(() => expect(beforeFetch).toHaveBeenCalledTimes(2))
+    })
+
+    it('does not delay stop() while it has not resolved', async () => {
+      const nats = fakeConsumer()
+      handle = await consumeEvents(nats.js, 'tracking', options({ beforeFetch: () => new Promise(() => {}) }))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      const started = Date.now()
+      await handle.stop()
+
+      expect(Date.now() - started).toBeLessThan(500)
+      expect(nats.fetches).toHaveLength(0)
+    })
+
+    it('a rejection is retried like a failed fetch', async () => {
+      const nats = fakeConsumer()
+      const beforeFetch = vi.fn().mockRejectedValueOnce(new Error('gate failed')).mockResolvedValue(undefined)
+      const opts = options({ beforeFetch, timing: { retryBaseMs: 10 } })
+      const msg = fakeMsg(validBody())
+      nats.push(msg)
+
+      handle = await consumeEvents(nats.js, 'tracking', opts)
+
+      await vi.waitFor(() => expect(msg.ack).toHaveBeenCalledOnce())
+      expect(opts.log.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ failures: 1 }),
+        'fetching messages failed, will retry',
+      )
+    })
+  })
+
+  describe('onIdle', () => {
+    it('is called after an empty fetch', async () => {
+      const nats = fakeConsumer()
+      const onIdle = vi.fn()
+      handle = await consumeEvents(nats.js, 'tracking', options({ onIdle }))
+      await vi.waitFor(() => expect(nats.fetches).toHaveLength(1))
+
+      nats.push(null)
+
+      await vi.waitFor(() => expect(onIdle).toHaveBeenCalledOnce())
+    })
+
+    it('is called after the ack of a message with nothing pending, not while messages are pending', async () => {
+      const nats = fakeConsumer()
+      const onIdle = vi.fn(() => void calls.push('idle'))
+      nats.push(fakeMsg(validBody(), { streamSequence: 1, pending: 1 }))
+      nats.push(fakeMsg(validBody(), { streamSequence: 2, pending: 0 }))
+
+      handle = await consumeEvents(nats.js, 'tracking', options({ onIdle }))
+
+      await vi.waitFor(() => expect(onIdle).toHaveBeenCalledOnce())
+      expect(calls).toEqual(['ack', 'ack', 'idle'])
+    })
+
+    it('is called after a quarantined (acked) message with nothing pending', async () => {
+      const nats = fakeConsumer()
+      const onIdle = vi.fn(() => void calls.push('idle'))
+      nats.push(fakeMsg('{not json', { pending: 0 }))
+
+      handle = await consumeEvents(nats.js, 'tracking', options({ onIdle }))
+
+      await vi.waitFor(() => expect(onIdle).toHaveBeenCalledOnce())
+      expect(calls).toEqual(['quarantine', 'ack', 'idle'])
+    })
+
+    it('is not called after a naked message', async () => {
+      const nats = fakeConsumer()
+      const onIdle = vi.fn()
+      const opts = options({ onIdle, handler: vi.fn(() => Promise.reject(new Error('poison'))) })
+      const poison = fakeMsg(validBody(), { pending: 0 })
+      nats.push(poison)
+
+      handle = await consumeEvents(nats.js, 'tracking', opts)
+
+      await vi.waitFor(() => expect(poison.nak).toHaveBeenCalledOnce())
+      await vi.waitFor(() => expect(nats.fetches).toHaveLength(2))
+      expect(onIdle).not.toHaveBeenCalled()
+    })
+
+    it('an error is logged and consuming goes on', async () => {
+      const nats = fakeConsumer()
+      const opts = options({ onIdle: vi.fn(() => Promise.reject(new Error('database down'))) })
+      nats.push(fakeMsg(validBody(), { streamSequence: 1, pending: 0 }))
+      const next = fakeMsg(validBody(), { streamSequence: 2, pending: 0 })
+      nats.push(next)
+
+      handle = await consumeEvents(nats.js, 'tracking', opts)
+
+      await vi.waitFor(() => expect(next.ack).toHaveBeenCalledOnce())
+      expect(opts.log.warn).toHaveBeenCalledWith(expect.objectContaining({ consumer: 'tracking' }), 'idle callback failed')
+    })
   })
 })

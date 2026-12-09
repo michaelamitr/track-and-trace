@@ -112,6 +112,10 @@ types. Every service keeps its own database, migration files, roles, errors and 
 
 Which events each consumer receives follows [EVENTS.md](EVENTS.md).
 
+`pnpm tracking:rebuild` deletes the consumer `tracking` and creates it again with the same config,
+so Tracking replays the whole stream with its normal processing code; there is never a second
+consumer ([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md)).
+
 ## Processing guarantees
 
 - At-least-once delivery; consumers are idempotent by `eventId` (inbox; planned
@@ -138,6 +142,27 @@ Which events each consumer receives follows [EVENTS.md](EVENTS.md).
   [docs/tracking-projection.md](docs/tracking-projection.md).
 - Services read only their own database; HTTP GET endpoints never read from
   NATS or another service.
+
+## CQRS, Event Sourcing and Event Replay
+
+Assignment 8.4.
+
+- **CQRS** (Command Query Responsibility Segregation): writes and reads use separate models.
+  **Used.** Commands go to Shipment (`POST /shipments`) and Scan Ingestion (`POST /scans`); the
+  queries of a shipment's status and history are answered by Tracking from its own read model,
+  which is built from events. The read side is eventually consistent with the write side.
+- **Event Sourcing**: the events are the source of truth of an entity, and its state is computed
+  from them. **Not used.** The source of truth of a shipment is the `shipments` table of the
+  Shipment Service; its events are published from the outbox *after* the data is written
+  ([ADR-0009](docs/adr/0009-transactional-outbox.md)), and the stream is not read back to rebuild
+  Shipment.
+- **Event Replay**: processing the stored events again to rebuild a derived state. **Used for
+  Tracking.** Everything in `tracking_db` is derived from the stream
+  ([ADR-0014](docs/adr/0014-tracking-stores-every-message.md)), the stream keeps every event, and
+  the projection gives the same result in any order, so `pnpm tracking:rebuild` can empty the
+  database and replay the stream into an identical read model (AC-05,
+  [ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md)). A Postgres advisory lock makes
+  sure that the rebuild and a running Tracking, or two instances, never work at the same time.
 
 ## Failure strategy
 
@@ -212,7 +237,11 @@ The rules are the same for every consumer and are decided in
   ready (its database works) although Tracking does not consume and Shipment's outbox grows; only
   `checks.nats` and the logs show it (ADR-0012).
 - **No orchestrator.** Docker restarts a container that exits, not one that is unhealthy. There is
-  one instance per service.
+  one instance per service; for Tracking an advisory lock enforces it.
+- **Reads are incomplete during a rebuild.** While Tracking replays the stream, its answers can be
+  older or shorter than before; they say so (`rebuilding: true`), and an unknown shipment answers
+  `503` instead of `404`. During the reset itself (before the replay) Tracking is stopped and does
+  not answer at all ([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md)).
 - **One machine, local credentials.** Passwords come from `.env`, not a secret store, and are
   visible to anyone who can inspect the containers.
 - **The two modes share ports**, so the system in compose and `pnpm dev:*` cannot run side by

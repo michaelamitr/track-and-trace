@@ -24,6 +24,7 @@ This log records how AI was used, where it was wrong, and how I verified its out
 | Shared packages `@tt/db` and `@tt/http` | Extracted the code from the services, wrote the tests and ADR-0013 | Proposed `@tt/db`; approved the rule that shared packages hold no tables or business logic |
 | Tracking Service (processing, read model, read API, tests) | Wrote the tests, the implementation and drafts of ADR-0011, ADR-0012, ADR-0014 and `docs/tracking-api.md` | Decided the data model, conflict handling and readiness rule, asked for the redesign (ADR-0014); reviewed the diffs; tested it manually (AC-01 to AC-04, AC-11, AC-12) |
 | Consumer failure handling (retries, quarantine, query time limits, shutdown, `@tt/lifecycle`, `RUNBOOK.md`) | Wrote the tests, the implementation and drafts of ADR-0015 and the RUNBOOK; found gaps in my first rules (unlimited `max_deliver`, raw bytes in the quarantine) | Decided the rules: which errors are transient, the retry delays, quarantine of invalid messages instead of dropping them, `GET /quarantine`, the 8-second shutdown; reviewed the diffs; tested AC-10 by hand |
+| Tracking rebuild (event replay), `GET /metrics` | Wrote the tests, the implementation and drafts of ADR-0017 | Decided the rebuild procedure, the lock, clearing the quarantine, the comparison and the API behaviour during a rebuild; reviewed the diffs |
 
 ## Cases where AI was wrong or incomplete
 
@@ -151,6 +152,11 @@ This log records how AI was used, where it was wrong, and how I verified its out
   ([ADR-0013 amendment](docs/adr/0013-shared-infrastructure-packages.md)) – Claude Code put it
   into `@tt/http` and AI recommended keeping it there. I chose a separate package: the code is
   shared infrastructure but has nothing to do with HTTP.
+- **`rebuilding` flag in Tracking responses** ([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md))
+  – my proposal: while a rebuild runs, responses say that the data may be incomplete. AI added
+  that an unknown shipment answers `503` instead of a misleading `404`. My follow-up idea,
+  consumer lag in every response, did not hold up: lag is per consumer, not per shipment, and is
+  almost never 0. I chose to expose it as an operational metric in `GET /metrics` (assignment 15.2).
 
 ## How I verify AI output
 

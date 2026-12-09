@@ -1,6 +1,6 @@
 # ADR-0006: Shared messaging package
 
-Status: Accepted (recorded 2026-11-07, amended 2026-11-08, 2026-11-16, 2026-11-25 and 2026-12-04)
+Status: Accepted (recorded 2026-11-07, amended 2026-11-08, 2026-11-16, 2026-11-25, 2026-12-04 and 2026-12-09)
 
 ## Context
 
@@ -64,6 +64,26 @@ check distinguishes:
 The setup step now also runs as the one-off container `nats-setup` in compose. The consequence
 "services cannot start before the setup step has run" now means: they do not start their NATS work
 before it.
+
+## Amendment 2026-12-09
+
+For the rebuild by event replay of Tracking
+([ADR-0017](0017-tracking-rebuild-by-event-replay.md)), `@tt/messaging` gained three generic
+additions:
+
+- `consumeEvents` option `beforeFetch`: awaited before every fetch, so a service can pause
+  fetching. A rejection is retried like a failed fetch; `stop()` does not wait for it. Tracking
+  uses it to fetch nothing while its instance lock is lost (ADR-0017 R2).
+- `consumeEvents` option `onIdle`: called after a fetch returned no message, and after a message
+  was acked whose delivery info said that nothing more is pending. An error in it is logged as a
+  warning and changes nothing else. Tracking uses it to delete its rebuild marker (ADR-0017 R6).
+- `MessageMetadata.pending`: the messages still pending for the consumer, from the delivery info of
+  the message.
+
+The package holds no service logic: it knows nothing about locks, rebuilds or databases. What the
+hooks do is decided by the service that passes them. Without them `consumeEvents` behaves as
+before. `resetConsumer` (delete, then `ensureConsumer`) is added for the rebuild command; services
+still only verify their consumer at startup.
 
 ## Rejected alternatives
 

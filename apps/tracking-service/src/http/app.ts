@@ -1,21 +1,24 @@
-import { createHttpApp, NotFoundError, registerHealthRoutes, type LoggerOption } from '@tt/http'
-import type { FastifyInstance } from 'fastify'
+import { createHttpApp, errorBody, NotFoundError, registerHealthRoutes, type LoggerOption } from '@tt/http'
+import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { ListQuarantine } from '../application/quarantine.js'
 import type { GetAnomalies, GetHistory, GetTracking } from '../application/read-tracking.js'
 import type { QuarantinedMessage } from '../db/quarantine.js'
 import type { StoredHistoryEntry, TrackingState } from '../domain/tracking-view.js'
 import type { TrackingHealthChecks } from '../health.js'
+import type { GetMetrics } from '../metrics.js'
 import { mapServiceError } from './errors.js'
 import {
   AnomaliesResponseSchema,
   ErrorBodySchema,
   HistoryResponseSchema,
+  MetricsResponseSchema,
   QuarantineQuerySchema,
   QuarantineResponseSchema,
   ShipmentParamsSchema,
   TrackingResponseSchema,
   type HistoryEntryResponse,
   type QuarantineResponse,
+  type TrackingErrorCode,
   type TrackingResponse,
 } from './schemas.js'
 
@@ -24,14 +27,16 @@ export type AppDeps = {
   getHistory: GetHistory
   getAnomalies: GetAnomalies
   listQuarantine: ListQuarantine
+  getMetrics: GetMetrics
   checks: TrackingHealthChecks
   /** A ready logger (main.ts) or Fastify logger options; tests pass false. */
   logger?: LoggerOption
 }
 
-function toTrackingResponse(state: TrackingState): TrackingResponse {
+function toTrackingResponse(state: TrackingState, rebuilding: boolean): TrackingResponse {
   return {
     ...state,
+    rebuilding,
     lastEventAt: state.lastEventAt.toISOString(),
     deliveredAt: state.deliveredAt?.toISOString() ?? null,
     updatedAt: state.updatedAt.toISOString(),
@@ -51,9 +56,25 @@ function toQuarantineResponse(message: QuarantinedMessage): QuarantineResponse['
   }
 }
 
-/** The shipment is not known until its shipment.registered has been processed. */
-function notFound(shipmentId: string): NotFoundError {
-  return new NotFoundError(`Shipment ${shipmentId} not found.`)
+/** Seconds a client should wait before asking again during a rebuild. */
+export const REBUILD_RETRY_AFTER_SECONDS = 5
+
+/**
+ * The shipment is not known until its shipment.registered has been processed.
+ * During a rebuild it may only not be replayed yet, so a 404 would mislead:
+ * 503 REBUILD_IN_PROGRESS with Retry-After instead (ADR-0017 R6).
+ */
+function unknownShipment(reply: FastifyReply, shipmentId: string, rebuilding: boolean) {
+  if (!rebuilding) throw new NotFoundError(`Shipment ${shipmentId} not found.`)
+  return reply
+    .header('Retry-After', String(REBUILD_RETRY_AFTER_SECONDS))
+    .status(503)
+    .send(
+      errorBody<TrackingErrorCode>(
+        'REBUILD_IN_PROGRESS',
+        `Shipment ${shipmentId} is not known yet: a rebuild is in progress. Retry later.`,
+      ),
+    )
 }
 
 /** Builds the HTTP app without listening, so tests can use app.inject. */
@@ -81,11 +102,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         response: { 200: TrackingResponseSchema, ...errorResponses },
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const { shipmentId } = request.params
-      const state = await deps.getTracking(shipmentId)
-      if (!state) throw notFound(shipmentId)
-      return toTrackingResponse(state)
+      const { rebuilding, value: state } = await deps.getTracking(shipmentId)
+      if (!state) return unknownShipment(reply, shipmentId, rebuilding)
+      return toTrackingResponse(state, rebuilding)
     },
   )
 
@@ -98,11 +119,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         response: { 200: HistoryResponseSchema, ...errorResponses },
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const { shipmentId } = request.params
-      const history = await deps.getHistory(shipmentId)
-      if (!history) throw notFound(shipmentId)
-      return { shipmentId: history.shipmentId, events: history.events.map(toEntryResponse) }
+      const { rebuilding, value: history } = await deps.getHistory(shipmentId)
+      if (!history) return unknownShipment(reply, shipmentId, rebuilding)
+      return { shipmentId: history.shipmentId, events: history.events.map(toEntryResponse), rebuilding }
     },
   )
 
@@ -115,10 +136,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         response: { 200: AnomaliesResponseSchema, ...errorResponses },
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const { shipmentId } = request.params
-      const anomalies = await deps.getAnomalies(shipmentId)
-      if (!anomalies) throw notFound(shipmentId)
+      const { rebuilding, value: anomalies } = await deps.getAnomalies(shipmentId)
+      if (!anomalies) return unknownShipment(reply, shipmentId, rebuilding)
       return {
         shipmentId: anomalies.shipmentId,
         afterDelivery: anomalies.afterDelivery.map(toEntryResponse),
@@ -126,6 +147,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
           ...conflict,
           receivedAt: conflict.receivedAt.toISOString(),
         })),
+        rebuilding,
       }
     },
   )
@@ -141,9 +163,22 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       },
     },
     async (request) => {
-      const messages = await deps.listQuarantine(request.query)
-      return { messages: messages.map(toQuarantineResponse) }
+      const { rebuilding, messages } = await deps.listQuarantine(request.query)
+      return { messages: messages.map(toQuarantineResponse), rebuilding }
     },
+  )
+
+  // Operational (ADR-0017 R7, assignment 15.2); no authentication (MVP). Never 503:
+  // without the database `rebuilding` is null, without NATS `consumer` is null.
+  app.get(
+    '/metrics',
+    {
+      schema: {
+        summary: 'Operational values: rebuild in progress, backlog of the "tracking" consumer',
+        response: { 200: MetricsResponseSchema, 500: ErrorBodySchema },
+      },
+    },
+    async () => deps.getMetrics(),
   )
 
   // ADR-0012: requests need only the database; without NATS the data only grows stale.

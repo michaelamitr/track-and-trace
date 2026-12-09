@@ -335,7 +335,7 @@ describe('failure between write and ACK', () => {
     await processAll(registration)
     const before = await readModel(db.pool, SHIPMENT_ID)
     const process = createProcessEvent({ pool: db.pool })
-    const metadata = { streamSequence: 2, subject: 'logistics.parcel.accepted.v1', deliveryCount: 1 }
+    const metadata = { streamSequence: 2, subject: 'logistics.parcel.accepted.v1', deliveryCount: 1, pending: 0 }
 
     await db.owner.query('REVOKE INSERT ON tracking_history FROM tracking_service')
     try {
@@ -553,7 +553,7 @@ describe('conflicts processed out of stream order', () => {
     const { registration, atHub } = journey()
     const second = { ...atHub, data: { ...atHub.data, facilityId: 'DEPOT-OSTRAVA' } }
     const process = createProcessEvent({ pool: db.pool })
-    const at = (streamSequence: number) => ({ streamSequence, subject: 'logistics.parcel.arrived_at_hub.v1', deliveryCount: 1 })
+    const at = (streamSequence: number) => ({ streamSequence, subject: 'logistics.parcel.arrived_at_hub.v1', deliveryCount: 1, pending: 0 })
     await process(registration, { ...at(1), subject: 'logistics.shipment.registered.v1' })
     await process(second, at(3))
     await process(atHub, at(2))
@@ -587,11 +587,11 @@ describe('conflicts processed out of stream order', () => {
     async function resultOf(order: typeof messages) {
       await clearTables(db.owner)
       for (const [index, event] of registrations.entries()) {
-        await process(event, { streamSequence: index + 1, subject: 'logistics.shipment.registered.v1', deliveryCount: 1 })
+        await process(event, { streamSequence: index + 1, subject: 'logistics.shipment.registered.v1', deliveryCount: 1, pending: 0 })
       }
       for (const { event, streamSequence } of order) {
         // A subject per message shows that the subject stays with its sequence.
-        await process(event, { streamSequence, subject: `logistics.parcel.test-${streamSequence}`, deliveryCount: 1 })
+        await process(event, { streamSequence, subject: `logistics.parcel.test-${streamSequence}`, deliveryCount: 1, pending: 0 })
       }
       return snapshot()
     }
@@ -619,7 +619,7 @@ describe('conflicts processed out of stream order', () => {
   it('rejects a new message whose stream sequence is already stored (the stream was reset alone)', async () => {
     const { registration, atHub } = journey()
     const process = createProcessEvent({ pool: db.pool })
-    const metadata = { streamSequence: 1, subject: 'logistics.shipment.registered.v1', deliveryCount: 1 }
+    const metadata = { streamSequence: 1, subject: 'logistics.shipment.registered.v1', deliveryCount: 1, pending: 0 }
     await process(registration, metadata)
     const before = await snapshot()
 

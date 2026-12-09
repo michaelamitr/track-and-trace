@@ -58,7 +58,9 @@ export const TEST_TIMING: ConsumerTiming = {
 }
 
 export async function clearTables(owner: pg.Pool): Promise<void> {
-  await owner.query('TRUNCATE received_messages, shipment_tracking, tracking_history, tracking_conflicts, quarantined_events')
+  await owner.query(
+    'TRUNCATE received_messages, shipment_tracking, tracking_history, tracking_conflicts, quarantined_events, rebuild_state',
+  )
 }
 
 /** Publishes in the given order; every copy is stored, also one with a known eventId (like Scan Ingestion). */

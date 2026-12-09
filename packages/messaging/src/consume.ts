@@ -12,6 +12,11 @@ export type MessageMetadata = {
   subject: string
   /** 1 for the first delivery to this consumer, higher for redeliveries. */
   deliveryCount: number
+  /**
+   * Messages of the consumer not yet delivered when this one was delivered
+   * (delivery info); 0 means nothing else waited in the stream at that moment.
+   */
+  pending: number
 }
 
 /**
@@ -80,6 +85,19 @@ export type ConsumeOptions = {
   quarantine(record: QuarantineRecord): Promise<void>
   log: ConsumerLogger
   timing?: Partial<ConsumerTiming>
+  /**
+   * Awaited before every fetch: while it has not resolved, no message is taken
+   * (the service can pause consuming). stop() does not wait for it. If it
+   * rejects, the fetch is retried like a failed fetch.
+   */
+  beforeFetch?(): Promise<void>
+  /**
+   * Called when the consumer has caught up: after a fetch returned no message,
+   * and after a message was acked whose delivery info said that no further
+   * messages were pending. Not called for a naked message. Errors are logged
+   * and otherwise ignored.
+   */
+  onIdle?(): Promise<void> | void
 }
 
 export type ConsumeHandle = {
@@ -98,6 +116,17 @@ export class StopSignal {
 
   get stopped(): boolean {
     return this.#stopped
+  }
+
+  /** Resolves `promise`, or undefined as soon as the signal is stopped. */
+  race<T>(promise: Promise<T>): Promise<T | undefined> {
+    if (this.#stopped) return Promise.resolve(undefined)
+    let wake!: () => void
+    const stopped = new Promise<undefined>((resolve) => {
+      wake = () => resolve(undefined)
+      this.#wakers.add(wake)
+    })
+    return Promise.race([promise, stopped]).finally(() => this.#wakers.delete(wake))
   }
 
   stop(): void {
@@ -170,6 +199,9 @@ function parseMessage(msg: JsMsg): Parsed {
 
 type Attempt = { result: 'done' } | { result: 'stopped' } | { result: 'permanent'; err: unknown }
 
+/** What happened to a message in the end; "acked" means processed or quarantined. */
+export type MessageOutcome = 'acked' | 'naked'
+
 /**
  * Handles one message by the rules of ADR-0015. Exported for unit tests;
  * consumeEvents calls it for every message.
@@ -178,13 +210,14 @@ export async function handleMessage(
   msg: JsMsg,
   options: ConsumeOptions,
   signal: StopSignal = new StopSignal(),
-): Promise<void> {
+): Promise<MessageOutcome> {
   const timing = { ...DEFAULT_CONSUMER_TIMING, ...options.timing }
   const { log } = options
   const metadata: MessageMetadata = {
     streamSequence: msg.info.streamSequence,
     subject: msg.subject,
     deliveryCount: msg.info.deliveryCount,
+    pending: msg.info.pending,
   }
 
   /**
@@ -222,9 +255,10 @@ export async function handleMessage(
   }
 
   /** The message is delivered again soon after a restart: never ack what is not finished. */
-  function nakStopped() {
+  function nakStopped(): MessageOutcome {
     log.info(metadata, 'stopping: message not finished, naked')
     msg.nak()
+    return 'naked'
   }
 
   // Ack wait must not expire while the message is handled, retries included.
@@ -237,14 +271,14 @@ export async function handleMessage(
       if (written.result !== 'done') return nakStopped()
       log.warn({ ...metadata, eventId, details }, 'invalid message quarantined')
       msg.ack()
-      return
+      return 'acked'
     }
 
     const { event } = parsed
     const handled = await untilDone(() => options.handler(event, metadata), options.isTransient)
     if (handled.result === 'done') {
       msg.ack()
-      return
+      return 'acked'
     }
     if (handled.result === 'stopped') return nakStopped()
 
@@ -254,7 +288,7 @@ export async function handleMessage(
     if (nakDelayMs !== undefined) {
       log.warn({ ...fields, retryInMs: nakDelayMs }, 'permanent error, message naked for a later delivery')
       msg.nak(nakDelayMs)
-      return
+      return 'naked'
     }
     const written = await quarantine({
       reason: 'PROCESSING_FAILED',
@@ -265,6 +299,7 @@ export async function handleMessage(
     if (written.result !== 'done') return nakStopped()
     log.error(fields, 'permanent error, message quarantined')
     msg.ack()
+    return 'acked'
   } finally {
     clearInterval(working)
   }
@@ -302,11 +337,23 @@ export async function consumeEvents(
     }
   }
 
+  async function idle(): Promise<void> {
+    try {
+      await options.onIdle?.()
+    } catch (err) {
+      log.warn({ consumer: consumerName, err }, 'idle callback failed')
+    }
+  }
+
   async function run(): Promise<void> {
     let failures = 0
     while (!signal.stopped) {
       let msg: JsMsg | null
       try {
+        if (options.beforeFetch) {
+          await signal.race(options.beforeFetch())
+          if (signal.stopped) return
+        }
         msg = await next()
         if (failures > 0) log.info({ consumer: consumerName, failures }, 'fetching messages recovered')
         failures = 0
@@ -318,18 +365,24 @@ export async function consumeEvents(
         await signal.sleep(retryInMs)
         continue
       }
-      if (!msg) continue
+      if (!msg) {
+        if (!signal.stopped) await idle()
+        continue
+      }
       if (signal.stopped) {
         // Arrived while stopping; not started, so it is delivered again after a restart.
         msg.nak()
         return
       }
+      let outcome: MessageOutcome
       try {
-        await handleMessage(msg, options, signal)
+        outcome = await handleMessage(msg, options, signal)
       } catch (err) {
         // Only an ack or nak can throw here (NATS closed); the message is delivered again.
         log.error({ consumer: consumerName, err }, 'acknowledging a message failed')
+        continue
       }
+      if (outcome === 'acked' && msg.info.pending === 0) await idle()
     }
   }
 
