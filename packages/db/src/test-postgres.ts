@@ -20,6 +20,8 @@ export const TEST_PASSWORDS = {
   shipment_service: 'testshipmentservice',
   tracking_owner: 'testtrackingowner',
   tracking_service: 'testtrackingservice',
+  sla_owner: 'testslaowner',
+  sla_service: 'testslaservice',
 } as const
 
 export type TestRole = keyof typeof TEST_PASSWORDS

@@ -20,6 +20,7 @@
     "@tt/http": "workspace:*",
     "@tt/lifecycle": "workspace:*",
     "@tt/messaging": "workspace:*",
+    "@tt/outbox": "workspace:*",
     "fastify": "^5.12.8",
     "pg": "^8.23.1",
     "pino": "^10.4.0",

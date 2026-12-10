@@ -3,29 +3,30 @@
 Operational procedures for Track & Trace. The rules behind them are in
 [ADR-0015](docs/adr/0015-consumer-failure-handling.md).
 
-Status: draft. The quarantine and `GET /quarantine` exist in the Tracking Service; SLA monitoring
-and Notification are planned.
+Status: draft. The quarantine and `GET /quarantine` exist in the Tracking and SLA Monitoring
+services; Notification is planned.
 
 The `nats` commands need the [NATS CLI](https://github.com/nats-io/natscli); it is not part of the
-compose images. SQL on `tracking_db`:
+compose images. SQL on `tracking_db` (or `sla_db`):
 
 ```sh
 docker compose exec postgres psql -U postgres -d tracking_db
+docker compose exec postgres psql -U postgres -d sla_db
 ```
 
 ## Containers
 
 The whole system runs with `docker compose up --build -d`
 ([ADR-0016](docs/adr/0016-compose-and-service-containers.md)). The service containers are
-`shipment-service`, `scan-ingestion-service` and `tracking-service`; `nats-setup` (its own image,
-from `packages/messaging`), `shipment-migrate` and `tracking-migrate` (the service's image) run once
-and exit with code 0.
+`shipment-service`, `scan-ingestion-service`, `tracking-service` and `sla-monitoring-service`;
+`nats-setup` (its own image, from `packages/messaging`), `shipment-migrate`, `tracking-migrate` and
+`sla-migrate` (the service's image) run once and exit with code 0.
 
 ```sh
 docker compose ps -a                          # state and health of every container
 docker compose logs -f tracking-service       # follow one service
 docker compose logs --since 10m shipment-service
-docker compose logs nats-setup shipment-migrate tracking-migrate
+docker compose logs nats-setup shipment-migrate tracking-migrate sla-migrate
 ```
 
 The logs are JSON lines with `service`; `docker compose logs --no-log-prefix tracking-service | jq`
@@ -58,7 +59,7 @@ not healthy, or wrong passwords in `.env`) and run `docker compose up -d` again.
 | `startup check failed, will retry` (info, about every 30 s, `step: "verify"` or `"onReady"`) | NATS is connected, but a startup check or starting the NATS work failed for a reason that may pass. `err` says what failed: for example `DatabaseUnavailableError` when Tracking's database does not answer its lost-database check, or a NATS timeout. The service stays up and keeps trying. |
 | `NATS connected and verified` | The stream (and consumer) are as declared; the service starts its NATS work. |
 | `startup failed` with "Run `pnpm nats:setup` first." | NATS works, but the stream or the consumer is missing or outdated. The process exits and Docker restarts it in a loop. Run `docker compose up -d nats-setup` (or `pnpm nats:setup` in development). |
-| `startup failed` with "Run pnpm db:migrate first." | A migration is pending. Run `docker compose up -d shipment-migrate` or `tracking-migrate`. |
+| `startup failed` with "Run pnpm db:migrate first." | A migration is pending. Run `docker compose up -d shipment-migrate`, `tracking-migrate` or `sla-migrate`. |
 | `startup failed` with "Tracking's data was lost. Run pnpm tracking:rebuild" | Tracking's database is empty, but its consumer has already acked deliveries. Docker restarts it in a loop. See [Restoring or losing Tracking's database](#restoring-or-losing-trackings-database). |
 
 ## NATS outage
@@ -70,6 +71,7 @@ not healthy, or wrong passwords in `.env`) and run `docker compose up -d` again.
 | Shipment | Ready (`"nats": "failed"` in `checks`). Registrations are accepted; their events wait in the outbox, the relay logs a warning per failed round. | The relay publishes the waiting events in order (`outbox relay recovered`). |
 | Scan Ingestion | Not ready (`503`). `POST /scans` answers `503` `DEPENDENCY_UNAVAILABLE`; scanners retry with the same `eventId`. | Ready again; scans are accepted. |
 | Tracking | Ready. Reads work, but no new events are processed (`fetching messages failed, will retry`). | The consumer continues where it stopped. |
+| SLA Monitoring | Ready. Reads work; no events are processed, the deadline scheduler is paused (no new incidents), and `sla.breached` events wait in its outbox. | The consumer continues; once it has caught up, the scheduler opens the incidents of the passed deadlines and the relay publishes the waiting events. |
 
 Every service logs `NATS connection lost` once when the connection drops and
 `NATS connection restored` once when it is back. If the service was started during the outage, it
@@ -92,8 +94,8 @@ stream ([ADR-0014](docs/adr/0014-tracking-stores-every-message.md)).
 nats consumer info LOGISTICS_EVENTS tracking
 ```
 
-The consumers are `tracking`, `sla-monitoring` and `notification`. The services of the last two are
-planned; until then their backlog only grows.
+The consumers are `tracking`, `sla-monitoring` and `notification`. The Notification service is
+planned; until then the backlog of `notification` only grows.
 
 | Line | Meaning |
 |---|---|
@@ -129,7 +131,8 @@ curl 'http://127.0.0.1:3003/quarantine?limit=20'
 curl 'http://127.0.0.1:3003/quarantine?reason=PROCESSING_FAILED'
 ```
 
-SLA monitoring and Notification will have their own quarantine and `GET /quarantine` (planned).
+SLA Monitoring has its own: `curl 'http://127.0.0.1:3004/quarantine'`, table `quarantined_events`
+in `sla_db` with the same columns. Notification will have its own (planned).
 
 All fields are described in [tracking-api.md](docs/tracking-api.md#get-quarantine-operational). The
 same in SQL on `tracking_db`:
@@ -160,7 +163,8 @@ A manual procedure. **Nothing here is automated**: there is no reprocess endpoin
 mark, the row stays in `quarantined_events`, and nothing checks that the message was reprocessed.
 
 Publishing stores a new message in the stream, and every consumer of the subject receives it.
-Consumers are idempotent by `eventId` (planned in SLA monitoring and Notification).
+Tracking is idempotent by `eventId`, SLA Monitoring by its state per shipment (a repeated
+registration or delivery changes nothing); Notification is planned.
 
 ### PROCESSING_FAILED
 
@@ -322,6 +326,61 @@ Where to look, in this order:
 
    A row means that the relay has not published it; check NATS and the log of the relay.
 3. It was published: look for it in `GET /quarantine`.
+
+## SLA incidents
+
+SLA Monitoring ([ADR-0018](docs/adr/0018-sla-monitoring.md), [sla-api.md](docs/sla-api.md)) opens at
+most one incident per shipment and publishes one `sla.breached` for it.
+
+```sh
+curl http://127.0.0.1:3004/sla/<shipmentId>
+curl http://127.0.0.1:3004/metrics
+# {"consumer":{"name":"sla-monitoring","pending":0,"ackPending":0,"redelivered":0},"incidents":{"open":1,"resolved":0}}
+```
+
+Open incidents, oldest first, and whether their event is published, on `sla_db`:
+
+```sql
+SELECT i.shipment_id, i.reason, i.effective_deadline, i.delivered_at, i.detected_at,
+       o.published_at
+  FROM sla_incidents i
+  LEFT JOIN outbox o ON o.payload->'data'->>'incidentId' = i.incident_id::text
+ WHERE i.status = 'OPEN'
+ ORDER BY i.detected_at;
+```
+
+| What you see | Meaning |
+|---|---|
+| `BREACHED`, `NOT_DELIVERED_IN_TIME` | No delivery was known when the scheduler checked after the deadline. Check Tracking (`GET /tracking/:id/history`) and the courier. |
+| `BREACHED`, `DELIVERED_LATE` | The earliest delivery is after the effective deadline. |
+| `RESOLVED`, `DELIVERED_ON_TIME_LATE_DATA` | A delivery that happened on time was reported after the breach (an offline scanner, or a backlog). The `sla.breached` was already published; no event announces the resolution. |
+| `PENDING` past the deadline | Normal until the next round (`SLA_CHECK_INTERVAL`, compose 10 s). Longer: the scheduler is paused (below). |
+| An incident whose outbox row has `published_at` null | NATS is down or the relay fails: see the warnings `outbox relay round failed, will retry`. The event is published once NATS is back; a row is never lost. |
+
+Incidents are never deleted or edited by hand: a wrong incident is resolved only by a delivery.
+
+### The paused scheduler
+
+The deadline scheduler opens `NOT_DELIVERED_IN_TIME` incidents only while the consumer
+`sla-monitoring` has caught up with the stream and NATS is connected, so that a delivery still
+waiting in the stream is never reported as missing. While it is paused, every round logs
+`deadline check skipped: consumer not caught up` at **debug** (not shown at the default level).
+
+Signs: `GET /metrics` shows `consumer.pending` above 0 or `consumer` `null`, and shipments stay
+`PENDING` past their deadline. Causes, in order:
+
+1. **A backlog**: after a restart, an outage or the first start (the consumer reads the whole stream).
+   Wait; the scheduler continues by itself once `pending` is 0.
+2. **NATS is down or unreachable**: see [NATS outage](#nats-outage).
+3. **The database is down**: messages wait for it (`transient error, retrying the message`), and rounds
+   log `deadline check failed, will retry`.
+
+Nothing needs to be done after it ends: the first round opens the incidents of every passed deadline,
+at most 100 per round.
+
+### Changing the grace period
+
+`SLA_GRACE_PERIOD` applies to shipments registered after the change; stored deadlines do not change.
 
 ## To be added in later lessons
 

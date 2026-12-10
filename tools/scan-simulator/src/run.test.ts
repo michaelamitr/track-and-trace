@@ -14,8 +14,9 @@ async function setup(stubOptions: Partial<Parameters<typeof startStub>[0]> = {})
   stub = await startStub({ now: clock.now, ...stubOptions })
   const lines: string[] = []
   const options: RunOptions = {
-    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url },
+    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url, sla: stub.url },
     delayMs: 100,
+    slaTimeoutMs: 30_000,
     retry: { maxAttempts: 4, baseDelayMs: 100 },
     clock,
     out: (line) => lines.push(line),
@@ -35,7 +36,9 @@ describe('runScenario timeline', () => {
       const shipment = result.shipments.find((s) => s.shipmentId === scan.shipmentId)!
       const occurredAt = Date.parse(scan.occurredAt)
       expect(shipment.anchor).toBeGreaterThanOrEqual(shipment.registeredAt + ANCHOR_MARGIN_MS)
-      expect(occurredAt).toBeGreaterThan(shipment.anchor)
+      // sla-resolved's delivery is timed from the deadline: still after the registration.
+      if (name === 'sla-resolved') expect(occurredAt).toBeGreaterThan(shipment.registeredAt)
+      else expect(occurredAt).toBeGreaterThan(shipment.anchor)
       // Never in the future, and at least the margin in the past.
       expect(occurredAt).toBeLessThanOrEqual(scan.sentAt - SEND_MARGIN_MS)
       expect(scan.occurredAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/)
@@ -118,5 +121,29 @@ describe('runScenario retries (AC-07)', () => {
     const result = await runScenario(plan('normal'), options)
     expect(stub.scanRequests().filter((b) => b.type === 'ACCEPTED')).toHaveLength(1)
     expect(result.failures).toBe(1)
+  })
+})
+
+describe('runScenario sla-resolved', () => {
+  it('polls GET /sla until BREACHED, then sends DELIVERED 5 s before the effective deadline it read', async () => {
+    const { stub, lines, options } = await setup()
+    const result = await runScenario(plan('sla-resolved'), options)
+
+    expect(result.failures).toBe(0)
+    const [shipment] = result.shipments
+    const [scan] = result.scans
+    const slaReads = stub.requests.filter((r) => r.path === `/sla/${shipment!.shipmentId}`)
+    expect(slaReads.length).toBeGreaterThan(1)
+    expect(shipment!.effectiveDeadline! - Date.parse(scan!.occurredAt)).toBe(5_000)
+    expect(scan).toMatchObject({ type: 'DELIVERED', status: 202 })
+    expect(lines.some((line) => line.includes('SLA BREACHED, effective deadline'))).toBe(true)
+  })
+
+  it('a shipment that is never BREACHED within the limit: a failure, and no delivery is sent', async () => {
+    const { stub, options } = await setup({ slaGraceMs: 3_600_000 })
+    const result = await runScenario(plan('sla-resolved'), { ...options, slaTimeoutMs: 5_000 })
+
+    expect(result.failures).toBe(2)
+    expect(stub.scanRequests()).toEqual([])
   })
 })

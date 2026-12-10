@@ -159,9 +159,31 @@ Payload (`data`):
 |---|---|---|
 | `incidentId` | UUID | SLA incident. At most one incident per shipment. |
 | `expectedDeliveryAt` | ISO 8601, UTC | Promised delivery time. |
-| `effectiveDeadline` | ISO 8601, UTC | `expectedDeliveryAt + SLA_GRACE_PERIOD`. |
+| `effectiveDeadline` | ISO 8601, UTC | `expectedDeliveryAt + SLA_GRACE_PERIOD`, with the grace period at registration. |
 | `reason` | `NOT_DELIVERED_IN_TIME` \| `DELIVERED_LATE` | Why the SLA was breached. |
 | `deliveredAt` | ISO 8601, UTC \| null | Delivery time if the shipment was delivered late, otherwise `null`. |
+
+Envelope values ([ADR-0018](docs/adr/0018-sla-monitoring.md)):
+
+| Field | Value |
+|---|---|
+| `eventId` | New for every incident; published with `Nats-Msg-Id` = `eventId` through the outbox, so the stream keeps one copy. |
+| `occurredAt`, `receivedAt` | The detection time: when SLA Monitoring opened the incident. |
+| `correlationId` | `shipmentId`. |
+| `causationId` | `DELIVERED_LATE`: the `eventId` of the `parcel.delivered` that set the delivery time (also when the incident is opened while processing a later registration). `NOT_DELIVERED_IN_TIME`: `null`, the cause is time, not an event. |
+
+When it is published:
+
+- `DELIVERED_LATE`: when the delivery (or a registration that arrives after it) is processed and the
+  earliest `occurredAt` of a `parcel.delivered` is after the effective deadline.
+- `NOT_DELIVERED_IN_TIME`: by the deadline scheduler, once the deadline has passed without a delivery,
+  and only while SLA Monitoring has caught up with the stream.
+- At most once per shipment, also after redeliveries and restarts (AC-08).
+
+**Resolution is not an event.** If a delivery that happened on time is reported after the breach, the
+incident is resolved (`DELIVERED_ON_TIME_LATE_DATA`, visible in
+[`GET /sla/:shipmentId`](docs/sla-api.md)), but nothing is published: consumers must accept that a
+published breach can turn out to be resolved.
 
 ```json
 {
@@ -169,15 +191,15 @@ Payload (`data`):
   "eventType": "sla.breached",
   "eventVersion": 1,
   "shipmentId": "0d40c8bb-e48f-4311-9223-1a54a7e197e4",
-  "occurredAt": "2026-10-29T18:00:00Z",
-  "receivedAt": "2026-10-29T18:00:00Z",
+  "occurredAt": "2026-10-29T18:00:04.512Z",
+  "receivedAt": "2026-10-29T18:00:04.512Z",
   "correlationId": "0d40c8bb-e48f-4311-9223-1a54a7e197e4",
-  "causationId": "5b3f7d0e-2c1a-4e8b-9f6d-3a2b1c0d9e8f",
+  "causationId": null,
   "producer": "sla-monitoring",
   "data": {
     "incidentId": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-    "expectedDeliveryAt": "2026-10-29T16:00:00Z",
-    "effectiveDeadline": "2026-10-29T18:00:00Z",
+    "expectedDeliveryAt": "2026-10-29T16:00:00.000Z",
+    "effectiveDeadline": "2026-10-29T18:00:00.000Z",
     "reason": "NOT_DELIVERED_IN_TIME",
     "deliveredAt": null
   }

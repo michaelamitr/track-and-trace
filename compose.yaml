@@ -31,6 +31,8 @@ services:
       SHIPMENT_SERVICE_PASSWORD: ${SHIPMENT_SERVICE_PASSWORD:?Set SHIPMENT_SERVICE_PASSWORD in .env}
       TRACKING_OWNER_PASSWORD: ${TRACKING_OWNER_PASSWORD:?Set TRACKING_OWNER_PASSWORD in .env}
       TRACKING_SERVICE_PASSWORD: ${TRACKING_SERVICE_PASSWORD:?Set TRACKING_SERVICE_PASSWORD in .env}
+      SLA_OWNER_PASSWORD: ${SLA_OWNER_PASSWORD:?Set SLA_OWNER_PASSWORD in .env}
+      SLA_SERVICE_PASSWORD: ${SLA_SERVICE_PASSWORD:?Set SLA_SERVICE_PASSWORD in .env}
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
@@ -77,6 +79,18 @@ services:
     command: ["node", "--import", "tsx", "src/db/migrate-cli.ts", "up"]
     environment:
       TRACKING_MIGRATIONS_DATABASE_URL: postgres://tracking_owner:${TRACKING_OWNER_PASSWORD:?Set TRACKING_OWNER_PASSWORD in .env}@postgres:5432/tracking_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  sla-migrate:
+    build:
+      context: .
+      dockerfile: apps/sla-monitoring-service/Dockerfile
+    command: ["node", "--import", "tsx", "src/db/migrate-cli.ts", "up"]
+    environment:
+      SLA_MIGRATIONS_DATABASE_URL: postgres://sla_owner:${SLA_OWNER_PASSWORD:?Set SLA_OWNER_PASSWORD in .env}@postgres:5432/sla_db
     depends_on:
       postgres:
         condition: service_healthy
@@ -152,6 +166,32 @@ services:
     healthcheck:
       <<: *service-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3003/health/ready"]
+
+  sla-monitoring-service:
+    build:
+      context: .
+      dockerfile: apps/sla-monitoring-service/Dockerfile
+    environment:
+      SLA_DATABASE_URL: postgres://sla_service:${SLA_SERVICE_PASSWORD:?Set SLA_SERVICE_PASSWORD in .env}@postgres:5432/sla_db
+      NATS_URL: nats://nats:4222
+      HOST: 0.0.0.0
+      SLA_MONITORING_PORT: "3004"
+      # Short for the demo (pnpm demo waits for incidents); the default is PT15M (ADR-0018).
+      SLA_GRACE_PERIOD: PT10S
+      SLA_CHECK_INTERVAL: PT10S
+    ports:
+      - "127.0.0.1:3004:3004"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sla-migrate:
+        condition: service_completed_successfully
+      nats-setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      <<: *service-healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3004/health/ready"]
 
 volumes:
   nats-data:

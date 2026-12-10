@@ -1,6 +1,7 @@
-// A small in-process stand-in for the three services, for the tests only. One server answers
-// all routes, so all three URLs point at it. It records every request and keeps a simplified
-// Tracking read model: R1 deduplication by eventId, R2 order by occurredAt, R4/R5 delivery.
+// A small in-process stand-in for the four services, for the tests only. One server answers
+// all routes, so all four URLs point at it. It records every request and keeps a simplified
+// Tracking read model: R1 deduplication by eventId, R2 order by occurredAt, R4/R5 delivery; and a
+// simplified SLA Monitoring: the incident is opened when GET /sla is read after the deadline.
 
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -21,10 +22,19 @@ export type StubOptions = {
   ignoreScanTypes?: string[]
   /** The containers' clock ahead of the simulator's by this much (registration time). */
   serverClockAheadMs?: number
+  /** SLA_GRACE_PERIOD of the stub's SLA Monitoring (default 10 s). */
+  slaGraceMs?: number
 }
 
 type StoredScan = { eventId: string; type: string; occurredAt: string; facilityId: string }
-type StoredShipment = { trackingNumber: string; registeredAt: string; reads: number; scans: Map<string, StoredScan> }
+type StoredShipment = {
+  trackingNumber: string
+  registeredAt: string
+  expectedDeliveryAt: string
+  reads: number
+  scans: Map<string, StoredScan>
+  incident: { reason: string } | null
+}
 
 const STATUS_BY_TYPE: Record<string, string> = {
   ACCEPTED: 'ACCEPTED',
@@ -64,6 +74,26 @@ function project(shipment: StoredShipment) {
   return { status: determining.status, lastLocation: determining.facilityId, history }
 }
 
+function slaOf(shipmentId: string, shipment: StoredShipment, options: StubOptions) {
+  const deadline = Date.parse(shipment.expectedDeliveryAt) + (options.slaGraceMs ?? 10_000)
+  const deliveries = [...shipment.scans.values()].filter((scan) => scan.type === 'DELIVERED').map((scan) => Date.parse(scan.occurredAt))
+  const deliveredAt = deliveries.length > 0 ? Math.min(...deliveries) : null
+  if (!shipment.incident) {
+    if (deliveredAt !== null && deliveredAt > deadline) shipment.incident = { reason: 'DELIVERED_LATE' }
+    if (deliveredAt === null && options.now() > deadline) shipment.incident = { reason: 'NOT_DELIVERED_IN_TIME' }
+  }
+  const onTime = deliveredAt !== null && deliveredAt <= deadline
+  const status = shipment.incident ? (onTime ? 'RESOLVED' : 'BREACHED') : onTime ? 'MET' : 'PENDING'
+  return {
+    shipmentId,
+    status,
+    expectedDeliveryAt: new Date(shipment.expectedDeliveryAt).toISOString(),
+    effectiveDeadline: new Date(deadline).toISOString(),
+    deliveredAt: deliveredAt === null ? null : new Date(deliveredAt).toISOString(),
+    incident: shipment.incident,
+  }
+}
+
 export async function startStub(options: StubOptions): Promise<Stub> {
   const requests: RecordedRequest[] = []
   const shipments = new Map<string, StoredShipment>()
@@ -93,8 +123,10 @@ export async function startStub(options: StubOptions): Promise<Stub> {
       shipments.set(shipmentId, {
         trackingNumber,
         registeredAt: new Date(options.now() + (options.serverClockAheadMs ?? 0)).toISOString(),
+        expectedDeliveryAt: body.expectedDeliveryAt,
         reads: 0,
         scans: new Map(),
+        incident: null,
       })
       return reply(201, { shipmentId, trackingNumber, ...body })
     }
@@ -114,6 +146,13 @@ export async function startStub(options: StubOptions): Promise<Stub> {
         if (!shipment.scans.has(body.eventId)) shipment.scans.set(body.eventId, body)
       }
       return reply(202, { eventId: body.eventId })
+    }
+
+    const slaMatch = /^\/sla\/([^/]+)$/.exec(path)
+    if (req.method === 'GET' && slaMatch) {
+      const shipment = shipments.get(slaMatch[1]!)
+      if (!shipment) return reply(404, { error: { code: 'NOT_FOUND' } })
+      return reply(200, slaOf(slaMatch[1]!, shipment, options))
     }
 
     const match = /^\/tracking\/([^/]+)(\/history|\/anomalies)?$/.exec(path)

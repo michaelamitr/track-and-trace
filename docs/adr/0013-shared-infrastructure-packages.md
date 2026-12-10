@@ -1,6 +1,6 @@
 # ADR-0013: Shared infrastructure packages
 
-Status: Accepted (recorded 2026-11-23, amended 2026-11-26)
+Status: Accepted (recorded 2026-11-23, amended 2026-11-26 and 2026-12-10)
 
 ## Context
 
@@ -65,6 +65,21 @@ connection type.
 It is a package of its own and not part of `@tt/http`: it is infrastructure shared by all three
 services, but it has nothing to do with HTTP. Closing the HTTP server is only one of its steps, next
 to stopping the consumer or the outbox relay, closing NATS and ending the pool.
+
+## Amendment 2026-12-10
+
+A fourth package, `@tt/outbox` ([`packages/outbox`](../../packages/outbox/src)), holds the
+transactional outbox of [ADR-0009](0009-transactional-outbox.md) as a technique:
+`insertOutboxEvent` (write an event in the caller's transaction) and the relay
+(`publishOutboxBatch`, `startOutboxRelay`: `FOR UPDATE SKIP LOCKED`, `msgID = eventId`, capped
+backoff). Shipment and SLA Monitoring use it ([ADR-0018](0018-sla-monitoring.md)); the relay moved
+unchanged from Shipment, whose behaviour and tests stay the same.
+
+The rule above applies, with one clarification like the one for `pgmigrations`: the package reads
+and writes one table, `outbox`, in the database of the service that calls it. The table belongs to
+the service: each service creates it in its own migration (the columns `event_id`, `subject`,
+`payload`, `created_at`, `published_at`), and decides which events to write and when. The package
+knows no other table, no event type and no business rule.
 
 ## Rejected alternatives
 

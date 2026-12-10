@@ -1,13 +1,3 @@
-import type pg from 'pg'
-import { subjectForEvent, type LogisticsEvent } from '@tt/contracts'
-
-type Queryable = Pick<pg.Pool | pg.PoolClient, 'query'>
-
-/** Writes an event to the outbox. Call it in the transaction that changes the data the event describes. */
-export async function insertOutboxEvent(db: Queryable, event: LogisticsEvent): Promise<void> {
-  await db.query(`INSERT INTO outbox (event_id, subject, payload) VALUES ($1, $2, $3)`, [
-    event.eventId,
-    subjectForEvent(event),
-    JSON.stringify(event),
-  ])
-}
+// Shipment's outbox (ADR-0009) uses the shared technique of @tt/outbox
+// (ADR-0013, amendment 2026-12-10); its table is created by Shipment's own migration.
+export { insertOutboxEvent } from '@tt/outbox'

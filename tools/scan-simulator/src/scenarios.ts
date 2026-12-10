@@ -1,13 +1,14 @@
 // Scenario planning: what is sent and in which order. Pure, no HTTP and no clock reads, so the
 // tests can check the plans directly. Scan times are offsets from the shipment's anchor, which is
-// only known after the registration (see run.ts).
+// only known after the registration, or (sla-resolved) from its effective deadline, which is read
+// from SLA Monitoring (see run.ts).
 
 import { randomUUID as nodeRandomUUID } from 'node:crypto'
 
 export const SCAN_TYPES = ['ACCEPTED', 'ARRIVED_AT_HUB', 'OUT_FOR_DELIVERY', 'DELIVERED'] as const
 export type ScanType = (typeof SCAN_TYPES)[number]
 
-export const SCENARIO_NAMES = ['normal', 'duplicate', 'out-of-order', 'late', 'many'] as const
+export const SCENARIO_NAMES = ['normal', 'duplicate', 'out-of-order', 'late', 'many', 'sla-breach', 'sla-resolved'] as const
 export type ScenarioName = (typeof SCENARIO_NAMES)[number]
 
 export function isScenarioName(value: string): value is ScenarioName {
@@ -23,11 +24,17 @@ export type Registration = {
   expectedDeliveryAt: string
 }
 
-/** What Tracking must show for the shipment once all its events are processed. */
+export type SlaStatus = 'MET' | 'BREACHED' | 'RESOLVED'
+
+/** What Tracking and SLA Monitoring must show for the shipment once all its events are processed. */
 export type Expectation = {
-  status: 'DELIVERED'
+  status: 'DELIVERED' | 'REGISTERED'
   historyEntries: number
   afterDeliveryAnomalies: number
+  /** GET /sla/:id status (AC-08, AC-09). */
+  sla: SlaStatus
+  /** The incident's reason, when one is expected. */
+  slaReason?: 'NOT_DELIVERED_IN_TIME'
 }
 
 export type PlannedShipment = {
@@ -45,7 +52,12 @@ export type PlannedScan = {
   readonly eventId: string
   readonly shipmentKey: string
   readonly type: ScanType
-  /** Whole seconds after the shipment's anchor; always > 0. */
+  /**
+   * What offsetSeconds counts from: the shipment's anchor (offset always > 0), or its effective
+   * deadline as SLA Monitoring reports it (sla-resolved; the offset is negative).
+   */
+  readonly relativeTo: 'anchor' | 'effectiveDeadline'
+  /** Whole seconds after `relativeTo`. */
   readonly offsetSeconds: number
   readonly facilityId: string
   readonly scannerId: string
@@ -55,6 +67,8 @@ export type Step =
   | { kind: 'register'; shipmentKey: string }
   | { kind: 'scan'; scan: PlannedScan; resend: boolean }
   | { kind: 'pause'; ms: number; reason: string }
+  /** Poll GET /sla/:id until it shows `status` (with a limit); also reads the effective deadline. */
+  | { kind: 'wait-sla'; shipmentKey: string; status: SlaStatus }
 
 export type ScenarioPlan = {
   name: ScenarioName
@@ -81,6 +95,8 @@ export const SCAN_OFFSET_SECONDS: Record<ScanType, number> = {
   DELIVERED: 7,
 }
 export const LATE_SCAN_OFFSET_SECONDS = 4
+/** sla-resolved: the delivery happened this long before the effective deadline (late data, on time). */
+export const SLA_RESOLVED_DELIVERY_OFFSET_SECONDS = -5
 
 const SCAN_PLACES: Record<ScanType, { facilityId: string; scannerId: string }> = {
   ACCEPTED: { facilityId: 'PRG-HUB-01', scannerId: 'PRG-SCANNER-03' },
@@ -111,13 +127,32 @@ function expectedDeliveryAt(now: Date): string {
   return toIsoUtc(Math.ceil(inDays / hour) * hour)
 }
 
-function plannedShipment(
-  name: ScenarioName,
-  index: number,
-  options: PlanOptions,
-  historyEntries: number,
-): PlannedShipment {
+/** The SLA scenarios: now, in whole seconds, so the deadline passes during the run. */
+function dueNow(now: Date): string {
+  return toIsoUtc(Math.floor(now.getTime() / 1000) * 1000)
+}
+
+const EXPECTATIONS: Record<ScenarioName, Expectation> = {
+  normal: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
+  duplicate: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
+  'out-of-order': { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
+  late: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES + 1, afterDeliveryAnomalies: 0, sla: 'MET' },
+  many: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
+  // AC-08: registered only.
+  'sla-breach': {
+    status: 'REGISTERED',
+    historyEntries: 1,
+    afterDeliveryAnomalies: 0,
+    sla: 'BREACHED',
+    slaReason: 'NOT_DELIVERED_IN_TIME',
+  },
+  // Registration + the late-reported on-time delivery.
+  'sla-resolved': { status: 'DELIVERED', historyEntries: 2, afterDeliveryAnomalies: 0, sla: 'RESOLVED' },
+}
+
+function plannedShipment(name: ScenarioName, index: number, options: PlanOptions): PlannedShipment {
   const key = `${name}-${index}`
+  const sla = name === 'sla-breach' || name === 'sla-resolved'
   return {
     key,
     registration: {
@@ -125,9 +160,9 @@ function plannedShipment(
       originFacilityId: SCAN_PLACES.ACCEPTED.facilityId,
       destination: 'Brno',
       recipientId: `cust-sim-${options.runId}-${index}`,
-      expectedDeliveryAt: expectedDeliveryAt(options.now),
+      expectedDeliveryAt: sla ? dueNow(options.now) : expectedDeliveryAt(options.now),
     },
-    expected: { status: 'DELIVERED', historyEntries, afterDeliveryAnomalies: 0 },
+    expected: EXPECTATIONS[name],
   }
 }
 
@@ -136,6 +171,7 @@ function physicalScans(shipmentKey: string, uuid: () => string): Record<ScanType
     eventId: uuid(),
     shipmentKey,
     type,
+    relativeTo: 'anchor',
     offsetSeconds: SCAN_OFFSET_SECONDS[type],
     ...SCAN_PLACES[type],
   })
@@ -151,7 +187,7 @@ const send = (scan: PlannedScan, resend = false): Step => ({ kind: 'scan', scan,
 
 /** Steps of one shipment in the scenarios that handle shipments one after another. */
 function singleShipmentSteps(
-  name: Exclude<ScenarioName, 'many'>,
+  name: Exclude<ScenarioName, 'many' | 'sla-breach' | 'sla-resolved'>,
   shipment: PlannedShipment,
   options: PlanOptions,
   uuid: () => string,
@@ -182,6 +218,7 @@ function singleShipmentSteps(
         eventId: uuid(),
         shipmentKey: shipment.key,
         type: 'ARRIVED_AT_HUB',
+        relativeTo: 'anchor',
         offsetSeconds: LATE_SCAN_OFFSET_SECONDS,
         ...LATE_SCAN_PLACE,
       }
@@ -195,13 +232,39 @@ function singleShipmentSteps(
   }
 }
 
+/**
+ * sla-breach (AC-08): registered, never delivered; the deadline passes during the run.
+ * sla-resolved: wait for the incident, then a delivery that happened before the deadline arrives
+ * late. All registrations come first, right after planning, so "due now" is about their
+ * registration time.
+ */
+function slaSteps(name: 'sla-breach' | 'sla-resolved', shipments: PlannedShipment[], uuid: () => string): Step[] {
+  const registrations: Step[] = shipments.map((shipment) => ({ kind: 'register', shipmentKey: shipment.key }))
+  if (name === 'sla-breach') return registrations
+  return [
+    ...registrations,
+    ...shipments.flatMap((shipment): Step[] => [
+      { kind: 'wait-sla', shipmentKey: shipment.key, status: 'BREACHED' },
+      send({
+        eventId: uuid(),
+        shipmentKey: shipment.key,
+        type: 'DELIVERED',
+        relativeTo: 'effectiveDeadline',
+        offsetSeconds: SLA_RESOLVED_DELIVERY_OFFSET_SECONDS,
+        ...SCAN_PLACES.DELIVERED,
+      }),
+    ]),
+  ]
+}
+
 export function planScenario(name: ScenarioName, options: PlanOptions): ScenarioPlan {
   const uuid = options.randomUUID ?? nodeRandomUUID
   const count = Math.max(1, Math.floor(options.shipments))
-  const historyEntries = name === 'late' ? NORMAL_HISTORY_ENTRIES + 1 : NORMAL_HISTORY_ENTRIES
-  const shipments = Array.from({ length: count }, (_, i) =>
-    plannedShipment(name, i + 1, options, historyEntries),
-  )
+  const shipments = Array.from({ length: count }, (_, i) => plannedShipment(name, i + 1, options))
+
+  if (name === 'sla-breach' || name === 'sla-resolved') {
+    return { name, shipments, steps: slaSteps(name, shipments, uuid) }
+  }
 
   if (name === 'many') {
     // All registrations first, then the scans round-robin: the first scan of every shipment,

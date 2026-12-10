@@ -19,6 +19,7 @@ COPY packages/db/package.json packages/db/
 COPY packages/http/package.json packages/http/
 COPY packages/lifecycle/package.json packages/lifecycle/
 COPY packages/messaging/package.json packages/messaging/
+COPY packages/outbox/package.json packages/outbox/
 # The pnpm store is a build cache, not part of the image.
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm install --frozen-lockfile --prod --store-dir /pnpm/store --filter "@tt/shipment-service..."
@@ -33,6 +34,7 @@ COPY --from=deps /app/packages/contracts/node_modules ./packages/contracts/node_
 COPY --from=deps /app/packages/db/node_modules ./packages/db/node_modules
 COPY --from=deps /app/packages/http/node_modules ./packages/http/node_modules
 COPY --from=deps /app/packages/messaging/node_modules ./packages/messaging/node_modules
+COPY --from=deps /app/packages/outbox/node_modules ./packages/outbox/node_modules
 # Sources; tests, .env and node_modules are excluded by .dockerignore.
 COPY tsconfig.base.json ./
 COPY packages/contracts ./packages/contracts
@@ -40,6 +42,7 @@ COPY packages/db ./packages/db
 COPY packages/http ./packages/http
 COPY packages/lifecycle ./packages/lifecycle
 COPY packages/messaging ./packages/messaging
+COPY packages/outbox ./packages/outbox
 COPY apps/shipment-service ./apps/shipment-service
 
 # Files stay owned by root: the service can read its code but not change it.

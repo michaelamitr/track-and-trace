@@ -13,7 +13,7 @@ async function demo(stubOptions: Partial<StubOptions> = {}, overrides: Partial<D
   stub = await startStub({ now: clock.now, ...stubOptions })
   const lines: string[] = []
   const code = await runDemo({
-    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url },
+    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url, sla: stub.url },
     clock,
     out: (line) => lines.push(line),
     retry: { maxAttempts: 3, baseDelayMs: 100 },
@@ -21,7 +21,8 @@ async function demo(stubOptions: Partial<StubOptions> = {}, overrides: Partial<D
     lateDelayMs: 2000,
     manyShipments: 3,
     readyTimeoutMs: 5_000,
-    trackingTimeoutMs: 5_000,
+    // Virtual time; longer than the stub's grace period (10 s), so sla-resolved can wait for BREACHED.
+    trackingTimeoutMs: 30_000,
     pollIntervalMs: 500,
     runId: 'test',
     ...overrides,
@@ -32,21 +33,37 @@ async function demo(stubOptions: Partial<StubOptions> = {}, overrides: Partial<D
 const count = (text: string, needle: string) => text.split(needle).length - 1
 
 describe('runDemo', () => {
-  it('waits for readiness and for Tracking, then reports ✓ for every shipment and exits 0', async () => {
+  it('waits for readiness and for Tracking and SLA, then reports ✓ for every shipment and exits 0', async () => {
     const { code, text, stub } = await demo({ notReadyTimes: 2, trackingLag: 3 })
     expect(code).toBe(0)
-    // Readiness was polled until it answered 200.
-    expect(stub.requests.filter((r) => r.path === '/health/ready').length).toBe(2 + 3)
+    // Readiness was polled until it answered 200, for all four services.
+    expect(stub.requests.filter((r) => r.path === '/health/ready').length).toBe(2 + 4)
+    expect(text).toContain('✓ SLA Monitoring ready')
     // Tracking answered 404 first and was polled again, not read once after a fixed sleep.
     const firstShipment = stub.requests.find((r) => r.path.startsWith('/tracking/'))!.path
     expect(stub.requests.filter((r) => r.path === firstShipment).length).toBeGreaterThan(3)
-    // 7 shipments (normal, duplicate, out-of-order, late, 3 × many), 3 checks each.
-    expect(count(text, '✓ status DELIVERED')).toBe(7)
+    // 9 shipments (normal, duplicate, out-of-order, late, 3 × many, sla-breach, sla-resolved).
+    expect(count(text, '✓ status DELIVERED')).toBe(8)
+    expect(count(text, '✓ status REGISTERED')).toBe(1)
     expect(count(text, '✓ history entries 5')).toBe(6)
     expect(count(text, '✓ history entries 6')).toBe(1)
-    expect(count(text, '✓ after-delivery anomalies 0')).toBe(7)
+    expect(count(text, '✓ history entries 2')).toBe(1)
+    expect(count(text, '✓ history entries 1')).toBe(1)
+    expect(count(text, '✓ after-delivery anomalies 0')).toBe(9)
+    // AC-09 for every delivered scenario, AC-08 and the resolved incident.
+    expect(count(text, '✓ SLA MET')).toBe(7)
+    expect(count(text, '✓ SLA BREACHED')).toBe(1)
+    expect(count(text, '✓ SLA reason NOT_DELIVERED_IN_TIME')).toBe(1)
+    expect(count(text, '✓ SLA RESOLVED')).toBe(1)
     expect(text).not.toContain('✗')
-    expect(text).toContain('✓ all 7 shipments as expected')
+    expect(text).toContain('✓ all 9 shipments as expected')
+    // sla-resolved waited for BREACHED, then sent its delivery 5 s before the effective deadline.
+    const resolved = stub.scanRequests().at(-1)
+    const slaRead = stub.requests.filter((r) => r.path === `/sla/${resolved.shipmentId}`)
+    expect(slaRead.length).toBeGreaterThan(1)
+    expect(text).toMatch(/sla-resolved .* SLA BREACHED, effective deadline (\S+)/)
+    const deadline = /SLA BREACHED, effective deadline (\S+)/.exec(text)![1]!
+    expect(Date.parse(deadline) - Date.parse(resolved.occurredAt)).toBe(5_000)
     // The history is printed: time, status, facility.
     expect(text).toMatch(/\d{4}-\d\d-\d\dT[\d:.]+Z {2}REGISTERED {8}-/)
     expect(text).toContain('anomalies: after delivery 0, conflicts 0')
@@ -57,14 +74,16 @@ describe('runDemo', () => {
     expect(code).toBe(1)
     expect(text).toContain('✗ status DELIVERED (got OUT_FOR_DELIVERY)')
     expect(text).toContain('✗ history entries 5 (got 4)')
-    expect(text).toContain('✗ timeout: 7 shipment(s)')
+    // Without the delivery the stub reports the deadline as missed: all 8 delivered shipments fail.
+    expect(text).toContain('✗ timeout: 8 shipment(s)')
   })
 
   it('a server clock far ahead puts REGISTERED after the delivery: the anomaly check fails', async () => {
     const { code, text } = await demo({ serverClockAheadMs: 60_000 })
     expect(code).toBe(1)
-    expect(count(text, '✓ status DELIVERED')).toBe(7)
-    expect(count(text, '✗ after-delivery anomalies 0 (got 1)')).toBe(7)
+    expect(count(text, '✓ status DELIVERED')).toBe(8)
+    // Every shipment with a delivery; sla-breach has none.
+    expect(count(text, '✗ after-delivery anomalies 0 (got 1)')).toBe(8)
     expect(text).not.toContain('✗ timeout')
   })
 
@@ -79,5 +98,16 @@ describe('runDemo', () => {
     expect(code).toBe(1)
     expect(text).toContain('✗ Shipment not ready after 2000 ms')
     expect(stub.requests.some((r) => r.method === 'POST')).toBe(false)
+  })
+
+  it('SLA expectations fail: an incident that never comes, and a delivered shipment that is not MET', async () => {
+    const { code, text } = await demo({ slaGraceMs: 3_600_000 })
+    expect(code).toBe(1)
+    // sla-resolved never sees BREACHED within the limit, so its delivery is not sent.
+    expect(text).toMatch(/sla-resolved .* SLA not BREACHED in time \(got PENDING\)  FAILED/)
+    expect(text).toContain('skipped: effective deadline unknown')
+    expect(text).toContain('✗ SLA BREACHED (got PENDING)')
+    expect(text).toContain('✗ SLA RESOLVED (got PENDING)')
+    expect(count(text, '✓ SLA MET')).toBe(7)
   })
 })

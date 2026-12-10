@@ -6,8 +6,12 @@
 // occurredAt is after the anchor, so shipment.registered stays first in the history (R2). A scan
 // is sent only once its occurredAt is at least SEND_MARGIN_MS in the past, so receivedAt is
 // never before occurredAt and no occurredAt is in the future.
+//
+// sla-resolved: its delivery is timed from the effective deadline that SLA Monitoring reports, read
+// while waiting for the shipment to be BREACHED (step "wait-sla").
 
 import {
+  getJson,
   joinUrl,
   postWithRetry,
   type Clock,
@@ -23,6 +27,7 @@ export type ServiceUrls = {
   shipment: string
   scanIngestion: string
   tracking: string
+  sla: string
 }
 
 export type RunOptions = {
@@ -33,7 +38,14 @@ export type RunOptions = {
   clock: Clock
   out: (line: string) => void
   requestTimeoutMs?: number
+  /** Limit of one "wait-sla" step (default 60 s). */
+  slaTimeoutMs?: number
+  /** Pause between two polls of GET /sla (default 500 ms). */
+  pollIntervalMs?: number
 }
+
+export const DEFAULT_SLA_TIMEOUT_MS = 60_000
+export const DEFAULT_POLL_INTERVAL_MS = 500
 
 export type RegisteredShipment = {
   scenario: string
@@ -44,6 +56,8 @@ export type RegisteredShipment = {
   registeredAt: number
   /** Scans happen after this instant. */
   anchor: number
+  /** Read from GET /sla by a "wait-sla" step. */
+  effectiveDeadline?: number
   expected: Expectation
 }
 
@@ -79,8 +93,29 @@ export function anchorAfter(registeredAt: number): number {
   return Math.ceil((registeredAt + ANCHOR_MARGIN_MS) / 1000) * 1000
 }
 
-export function occurredAtOf(scan: PlannedScan, anchor: number): number {
-  return anchor + scan.offsetSeconds * 1000
+/** null when the scan is timed from an effective deadline that was not read. */
+export function occurredAtOf(scan: PlannedScan, shipment: Pick<RegisteredShipment, 'anchor' | 'effectiveDeadline'>): number | null {
+  const base = scan.relativeTo === 'anchor' ? shipment.anchor : shipment.effectiveDeadline
+  return base === undefined ? null : base + scan.offsetSeconds * 1000
+}
+
+type SlaBody = { status?: string; effectiveDeadline?: string }
+
+/** Polls GET /sla/:id until it shows `status` or the limit passes; returns the last answer. */
+async function waitForSla(
+  shipmentId: string,
+  status: string,
+  options: RunOptions,
+): Promise<{ reached: boolean; body: SlaBody | null; httpStatus: number | null }> {
+  const { clock } = options
+  const deadline = clock.now() + (options.slaTimeoutMs ?? DEFAULT_SLA_TIMEOUT_MS)
+  for (;;) {
+    const result = await getJson(joinUrl(options.urls.sla, `/sla/${shipmentId}`), options.requestTimeoutMs)
+    const body = result.status === 200 ? (result.body as SlaBody) : null
+    if (body?.status === status) return { reached: true, body, httpStatus: result.status }
+    if (clock.now() >= deadline) return { reached: false, body, httpStatus: result.status }
+    await clock.sleep(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
+  }
 }
 
 export async function runScenario(plan: ScenarioPlan, options: RunOptions): Promise<RunResult> {
@@ -148,6 +183,28 @@ export async function runScenario(plan: ScenarioPlan, options: RunOptions): Prom
       continue
     }
 
+    if (step.kind === 'wait-sla') {
+      const shipment = registered.get(step.shipmentKey)
+      if (!shipment) {
+        result.failures++
+        out(`${label} ${step.shipmentKey} wait for SLA ${step.status} skipped: shipment not registered`)
+        continue
+      }
+      out(`${label} ship ${short(shipment.shipmentId)}  waiting for SLA ${step.status}…`)
+      const waited = await waitForSla(shipment.shipmentId, step.status, options)
+      const deadline = waited.body?.effectiveDeadline
+      // Only once the status is reached: the delivery must come after the incident.
+      if (waited.reached && deadline) shipment.effectiveDeadline = Date.parse(deadline)
+      if (waited.reached) {
+        out(`${label} ship ${short(shipment.shipmentId)}  SLA ${step.status}, effective deadline ${deadline}`)
+      } else {
+        result.failures++
+        const got = waited.body?.status ?? (waited.httpStatus === null ? 'no response' : String(waited.httpStatus))
+        out(`${label} ship ${short(shipment.shipmentId)}  SLA not ${step.status} in time (got ${got})  FAILED`)
+      }
+      continue
+    }
+
     const { scan } = step
     const shipment = registered.get(scan.shipmentKey)
     if (!shipment) {
@@ -155,7 +212,12 @@ export async function runScenario(plan: ScenarioPlan, options: RunOptions): Prom
       out(`${label} ${scan.shipmentKey} ${scan.type} skipped: shipment not registered`)
       continue
     }
-    const occurredAtMs = occurredAtOf(scan, shipment.anchor)
+    const occurredAtMs = occurredAtOf(scan, shipment)
+    if (occurredAtMs === null) {
+      result.failures++
+      out(`${label} ship ${short(shipment.shipmentId)}  ${scan.type} skipped: effective deadline unknown`)
+      continue
+    }
     const waitMs = occurredAtMs + SEND_MARGIN_MS - clock.now()
     if (waitMs > 0) await clock.sleep(waitMs)
 

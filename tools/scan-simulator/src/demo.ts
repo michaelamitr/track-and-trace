@@ -1,5 +1,6 @@
-// `pnpm demo`: waits until the three services are ready, runs the scenarios, then polls Tracking
-// until every shipment shows its expected result or the timeout passes, and prints a report.
+// `pnpm demo`: waits until the four services are ready, runs the scenarios, then polls Tracking and
+// SLA Monitoring until every shipment shows its expected result or the timeout passes, and prints a
+// report.
 
 import { getJson, joinUrl, type Clock, type RetryPolicy } from './http.js'
 import {
@@ -20,14 +21,22 @@ export type DemoOptions = {
   lateDelayMs: number
   manyShipments: number
   readyTimeoutMs: number
-  /** For all shipments together, counted from the end of the sending. */
+  /** For all shipments together, counted from the end of the sending; also the limit of a "wait-sla" step. */
   trackingTimeoutMs: number
   pollIntervalMs: number
   requestTimeoutMs?: number
   runId?: string
 }
 
-const DEMO_SCENARIOS: readonly ScenarioName[] = ['normal', 'duplicate', 'out-of-order', 'late', 'many']
+const DEMO_SCENARIOS: readonly ScenarioName[] = [
+  'normal',
+  'duplicate',
+  'out-of-order',
+  'late',
+  'many',
+  'sla-breach',
+  'sla-resolved',
+]
 
 type HistoryEvent = {
   status: string
@@ -44,6 +53,10 @@ type Observed = {
   history: HistoryEvent[]
   afterDelivery?: number
   conflicts?: number
+  /** GET /sla/:id: HTTP status, SLA status and the incident's reason. */
+  slaHttpStatus?: number | null
+  sla?: string
+  slaReason?: string | null
 }
 
 export type Check = { ok: boolean; text: string }
@@ -64,6 +77,18 @@ export function checkShipment(shipment: RegisteredShipment, observed: Observed):
       ok: observed.afterDelivery === expected.afterDeliveryAnomalies,
       text: `after-delivery anomalies ${expected.afterDeliveryAnomalies} (got ${shown(observed.afterDelivery)})`,
     },
+    {
+      ok: observed.sla === expected.sla,
+      text: `SLA ${expected.sla} (got ${shown(observed.sla)})`,
+    },
+    ...(expected.slaReason
+      ? [
+          {
+            ok: observed.slaReason === expected.slaReason,
+            text: `SLA reason ${expected.slaReason} (got ${shown(observed.slaReason ?? undefined)})`,
+          },
+        ]
+      : []),
   ]
 }
 
@@ -71,14 +96,22 @@ export function checkShipment(shipment: RegisteredShipment, observed: Observed):
 function reachedExpected(shipment: RegisteredShipment, observed: Observed): boolean {
   return (
     observed.status === shipment.expected.status &&
-    observed.history.length === shipment.expected.historyEntries
+    observed.history.length === shipment.expected.historyEntries &&
+    observed.sla === shipment.expected.sla
   )
 }
 
-async function observe(trackingUrl: string, shipmentId: string, timeoutMs?: number): Promise<Observed> {
-  const base = joinUrl(trackingUrl, `/tracking/${shipmentId}`)
+async function observeSla(slaUrl: string, shipmentId: string, timeoutMs?: number) {
+  const sla = await getJson(joinUrl(slaUrl, `/sla/${shipmentId}`), timeoutMs)
+  const body = sla.status === 200 ? (sla.body as { status?: string; incident?: { reason?: string } | null }) : null
+  return { slaHttpStatus: sla.status, sla: body?.status, slaReason: body?.incident?.reason ?? null }
+}
+
+async function observe(urls: ServiceUrls, shipmentId: string, timeoutMs?: number): Promise<Observed> {
+  const sla = await observeSla(urls.sla, shipmentId, timeoutMs)
+  const base = joinUrl(urls.tracking, `/tracking/${shipmentId}`)
   const tracking = await getJson(base, timeoutMs)
-  if (tracking.status !== 200) return { trackingStatus: tracking.status, history: [] }
+  if (tracking.status !== 200) return { trackingStatus: tracking.status, history: [], ...sla }
   const body = tracking.body as { status?: string; lastLocation?: string | null }
   const history = await getJson(`${base}/history`, timeoutMs)
   const events = history.status === 200 ? ((history.body as { events?: HistoryEvent[] }).events ?? []) : []
@@ -87,6 +120,7 @@ async function observe(trackingUrl: string, shipmentId: string, timeoutMs?: numb
     status: body.status,
     lastLocation: body.lastLocation,
     history: events,
+    ...sla,
   }
 }
 
@@ -109,6 +143,7 @@ export async function waitForReady(options: DemoOptions): Promise<boolean> {
     ['Shipment', options.urls.shipment],
     ['Scan Ingestion', options.urls.scanIngestion],
     ['Tracking', options.urls.tracking],
+    ['SLA Monitoring', options.urls.sla],
   ]
   const deadline = clock.now() + options.readyTimeoutMs
   for (const [name, url] of services) {
@@ -144,6 +179,12 @@ function printShipment(out: (line: string) => void, shipment: RegisteredShipment
     }
     out(`  anomalies: after delivery ${observed.afterDelivery ?? '?'}, conflicts ${observed.conflicts ?? '?'}`)
   }
+  if (observed.sla === undefined) {
+    const got = observed.slaHttpStatus == null ? 'no response' : String(observed.slaHttpStatus)
+    out(`  SLA: not visible in SLA Monitoring (GET /sla: ${got})`)
+  } else {
+    out(`  SLA: ${observed.sla}${observed.slaReason ? ` (${observed.slaReason})` : ''}`)
+  }
   for (const check of checks) out(`  ${check.ok ? '✓' : '✗'} ${check.text}`)
 }
 
@@ -164,19 +205,19 @@ export async function runDemo(options: DemoOptions): Promise<number> {
       lateDelayMs: options.lateDelayMs,
       now: new Date(clock.now()),
     })
-    results.push(await runScenario(plan, { ...options }))
+    results.push(await runScenario(plan, { ...options, slaTimeoutMs: options.trackingTimeoutMs }))
   }
   const sendFailures = results.reduce((sum, result) => sum + result.failures, 0)
   const shipments = results.flatMap((result) => result.shipments)
 
   out('')
-  out(`Waiting for Tracking (at most ${options.trackingTimeoutMs} ms)…`)
+  out(`Waiting for Tracking and SLA Monitoring (at most ${options.trackingTimeoutMs} ms)…`)
   const deadline = clock.now() + options.trackingTimeoutMs
   const observed = new Map<string, Observed>()
   const pending = new Set(shipments)
   for (;;) {
     for (const shipment of [...pending]) {
-      const state = await observe(options.urls.tracking, shipment.shipmentId, options.requestTimeoutMs)
+      const state = await observe(options.urls, shipment.shipmentId, options.requestTimeoutMs)
       observed.set(shipment.shipmentId, state)
       if (reachedExpected(shipment, state)) pending.delete(shipment)
     }
@@ -186,7 +227,7 @@ export async function runDemo(options: DemoOptions): Promise<number> {
 
   let failedChecks = 0
   for (const shipment of shipments) {
-    const state = observed.get(shipment.shipmentId) ?? { trackingStatus: null, history: [] }
+    const state: Observed = observed.get(shipment.shipmentId) ?? { trackingStatus: null, history: [] }
     if (state.status !== undefined) {
       await addAnomalies(options.urls.tracking, shipment.shipmentId, state, options.requestTimeoutMs)
     }
