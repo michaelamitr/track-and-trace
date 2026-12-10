@@ -161,3 +161,52 @@ notifications.
   is processed or quarantined.
 - Negative: a pull that was already waiting when the lock connection was lost can still deliver
   one message; it is processed like any other (idempotent by stream sequence).
+
+## Amendment 2026-12-10
+
+### R8 Tracking refuses to start when its database was lost
+
+Before this amendment, Tracking started on an empty `tracking_db` (lost and migrated again, or
+emptied by hand) and consumed from where its consumer stood: every earlier event was missing from
+the read model, and nothing said so.
+
+At startup, once NATS is available and the stream and the consumer `tracking` are verified, and
+before the consumer starts (the same place as the check for an outdated setup,
+[ADR-0016](0016-compose-and-service-containers.md)), Tracking checks
+([`lost-database.ts`](../../apps/tracking-service/src/lost-database.ts)):
+
+- the rebuild marker (R6) exists: no check, a rebuild is replaying into an empty database;
+- otherwise the database counts as lost when `received_messages` and `quarantined_events` have no
+  rows and the consumer info says that the consumer has acked at least one delivery
+  (`ack_floor.consumer_seq > 0`).
+
+A lost database ends the startup like an outdated setup: fatal "Tracking's database is empty, but
+consumer tracking has already acked N deliveries: Tracking's data was lost. Run pnpm
+tracking:rebuild …", exit 1, no connection string in the log. In compose the container then
+restarts in a loop until `pnpm tracking:rebuild` has run (see the [RUNBOOK](../../RUNBOOK.md)). The
+error is a `StartupCheckFailedError` ([ADR-0006](0006-shared-messaging-package.md) amendment
+2026-12-10), so `startNatsInBackground` ends the startup with it instead of retrying. A database
+that does not answer the check's query is a `DatabaseUnavailableError`: the check is retried and
+logged as `startup check failed, will retry` with that error, not as waiting for NATS.
+
+The check is sound because every acked message is recorded first: a processed one in
+`received_messages` (in the transaction that commits before the ack), an invalid or failing one in
+`quarantined_events` (ADR-0015). Rows are only deleted by the rebuild, which sets the marker in the
+same transaction. The stream keeps every event (`max_age` 0), so the server never moves the ack
+floor over an unacked message it has dropped.
+
+**Why `ack_floor.consumer_seq` and not stream sequences.** The consumer sequence counts only the
+deliveries of this consumer; the stream sequence counts every message of the stream. Comparing
+`ack_floor.stream_seq` (or the stream's first or last sequence) with an empty database would need a
+guarantee that the server never moves this filtered consumer's floor over messages Tracking does
+not receive, for example `sla.breached` later, and that is not verified: a false alarm would stop
+the service. A test shows that messages outside the filter, before, between and after Tracking's
+own deliveries, do not raise `ack_floor.consumer_seq`.
+
+**Limits.**
+
+- Checked only at startup. A database emptied while Tracking runs is not detected, and once new
+  messages are processed into it the next startup does not detect it either.
+- A database restored from an older backup is not empty, so it is not detected: the events
+  between the backup and the consumer's position are missing. After any restore, run
+  `pnpm tracking:rebuild`.

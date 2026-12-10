@@ -2,14 +2,26 @@ import { jetstreamManager, type JetStreamManager } from '@nats-io/jetstream'
 import type { NatsConnection } from '@nats-io/transport-node'
 import { closeNats, connectNats, type NatsLogger } from './connection.js'
 import { StopSignal } from './consume.js'
-import { NatsSetupError } from './setup.js'
 
-// Starting a service without NATS (ADR-0016 rule 4, ADR-0006 amendment 2026-12-04).
+// Starting a service without NATS (ADR-0016 rule 4, ADR-0006 amendments 2026-12-04 and 2026-12-10).
+
+/**
+ * A startup check found something that waiting does not fix (a missing or
+ * outdated setup, a lost database …): startNatsInBackground ends the startup
+ * with it instead of retrying, and the service exits. Services extend it for
+ * their own checks.
+ */
+export class StartupCheckFailedError extends Error {
+  override name = 'StartupCheckFailedError'
+}
+
+/** Where a retried startup failure happened; only "connect" is known to be NATS. */
+export type StartupStep = 'connect' | 'verify' | 'onReady'
 
 export type NatsStartupTiming = {
   /** Pause between two attempts to connect and verify. */
   retryMs: number
-  /** "waiting for NATS" is logged at most this often. */
+  /** Each retry message ("waiting for NATS", "startup check failed, will retry") is logged at most this often. */
   waitingLogIntervalMs: number
 }
 
@@ -24,9 +36,10 @@ export type NatsStartupOptions = {
   name: string
   log: NatsLogger
   /**
-   * Read-only checks after connecting (verifyStream, verifyConsumer). A
-   * NatsSetupError ends the startup; any other error means NATS is not usable
-   * yet, and the checks are tried again.
+   * Read-only checks after connecting (verifyStream, verifyConsumer, a
+   * service's own checks). A StartupCheckFailedError (such as a NatsSetupError)
+   * ends the startup; any other error is logged with the error itself and the
+   * checks are tried again: the error's type and message tell its source.
    */
   verify(jsm: JetStreamManager): Promise<void>
   /**
@@ -43,7 +56,8 @@ export type NatsStartup = {
   connection(): NatsConnection | undefined
   /**
    * Resolves with "ready" after onReady, or "stopped" after stopWaiting();
-   * rejects with the NatsSetupError when the setup is missing or outdated.
+   * rejects with the StartupCheckFailedError of a failed check (a NatsSetupError
+   * when the setup is missing or outdated).
    */
   readonly done: Promise<'ready' | 'stopped'>
   /**
@@ -58,10 +72,15 @@ export type NatsStartup = {
 /**
  * Connects to NATS in the background without a limit, verifies the setup and
  * then calls onReady, so the service can serve HTTP meanwhile:
- * - NATS unreachable, or JetStream does not answer yet: keep trying, and log
- *   "waiting for NATS" at most every `waitingLogIntervalMs`;
- * - stream or consumer missing or outdated: `done` rejects with the
- *   NatsSetupError, and the service exits.
+ * - connecting fails (NATS unreachable, or JetStream does not answer yet): keep
+ *   trying, and log "waiting for NATS" (step "connect");
+ * - verify or onReady throws any other error: keep trying, and log "startup
+ *   check failed, will retry" with the error and the step ("verify",
+ *   "onReady"), since the source is not necessarily NATS;
+ * - a check throws a StartupCheckFailedError (for example the stream or the
+ *   consumer is missing or outdated): `done` rejects with it, and the service
+ *   exits.
+ * Each retry message is logged at most every `waitingLogIntervalMs`.
  * Once connected, the client itself reconnects without a limit and logs a lost
  * and a restored connection once each.
  */
@@ -72,17 +91,20 @@ export function startNatsInBackground(options: NatsStartupOptions): NatsStartup 
   let nc: NatsConnection | undefined
   let ready: NatsConnection | undefined
   let starting: Promise<void> | undefined
-  let lastWaitingLog: number | undefined
+  const lastLogged = new Map<string, number>()
 
-  function logWaiting(err: unknown) {
+  function logRetry(step: StartupStep, err: unknown) {
+    const msg = step === 'connect' ? 'waiting for NATS' : 'startup check failed, will retry'
     const now = Date.now()
-    if (lastWaitingLog !== undefined && now - lastWaitingLog < timing.waitingLogIntervalMs) return
-    lastWaitingLog = now
-    log.info({ reason: err instanceof Error ? err.message : String(err) }, 'waiting for NATS')
+    const last = lastLogged.get(msg)
+    if (last !== undefined && now - last < timing.waitingLogIntervalMs) return
+    lastLogged.set(msg, now)
+    log.info({ step, err }, msg)
   }
 
   async function connectAndVerify(): Promise<'ready' | 'stopped'> {
     while (!signal.stopped) {
+      let step: StartupStep = 'connect'
       try {
         if (!nc) {
           const connected = await connectNats(options.url, {
@@ -98,8 +120,11 @@ export function startNatsInBackground(options: NatsStartupOptions): NatsStartup 
           }
           nc = connected
         }
-        await options.verify(await jetstreamManager(nc))
+        const jsm = await jetstreamManager(nc)
+        step = 'verify'
+        await options.verify(jsm)
         if (signal.stopped) break
+        step = 'onReady'
         const openNc = nc
         starting = Promise.resolve(options.onReady(openNc))
         try {
@@ -112,8 +137,8 @@ export function startNatsInBackground(options: NatsStartupOptions): NatsStartup 
         return 'ready'
       } catch (err) {
         if (signal.stopped) break
-        if (err instanceof NatsSetupError) throw err
-        logWaiting(err)
+        if (err instanceof StartupCheckFailedError) throw err
+        logRetry(step, err)
         await signal.sleep(timing.retryMs)
       }
     }

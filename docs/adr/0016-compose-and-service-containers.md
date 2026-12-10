@@ -136,6 +136,18 @@ base image (no extra packages).
   orchestrator in compose.
 - Neutral: the host ports are published on `127.0.0.1` only, as before.
 
+## Amendment 2026-12-10
+
+Rule 4 is generalised from the NATS setup to any startup check:
+
+| At startup | Then |
+|---|---|
+| Connecting to NATS fails (no connection, or JetStream does not answer yet) | Keep waiting; log `waiting for NATS` (`step: "connect"`). |
+| A startup check, or starting the NATS work, throws any other error (for example the database does not answer Tracking's lost-database check) | Keep retrying; log `startup check failed, will retry` with the error itself and `step: "verify"` or `"onReady"`. The error's type and message say what failed; it is no longer reported as waiting for NATS. |
+| A startup check fails for a reason that waiting does not fix: the stream or consumer is missing or outdated, or Tracking's database was lost ([ADR-0017](0017-tracking-rebuild-by-event-replay.md) R8) | Exit non-zero with the check's message; the restart policy starts the service again. |
+
+Each retry message is logged at most about every 30 seconds, each on its own (rule 8).
+
 ## Rejected alternatives
 
 - Bundling each service into JavaScript (esbuild): smaller and faster images, but a build step

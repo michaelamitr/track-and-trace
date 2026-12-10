@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { connectNats } from './connection.js'
 import { LOGISTICS_STREAM } from './stream.js'
 import { NatsSetupError, setupNats, verifyConsumer, verifyStream } from './setup.js'
-import { startNatsInBackground, type NatsStartup, type NatsStartupOptions } from './startup.js'
+import { startNatsInBackground, StartupCheckFailedError, type NatsStartup, type NatsStartupOptions } from './startup.js'
 import { startNats, type TestNats } from './test-nats.js'
 
 let nats: TestNats
@@ -90,6 +90,8 @@ describe('startNatsInBackground', () => {
       await vi.waitFor(() => expect(messages(log.info, 'waiting for NATS')).toBe(2), { timeout: 3_000 })
       await sleep(500)
       expect(messages(log.info, 'waiting for NATS')).toBe(2)
+      expect(log.info).toHaveBeenCalledWith({ step: 'connect', err: expect.any(Error) }, 'waiting for NATS')
+      expect(messages(log.info, 'startup check failed, will retry')).toBe(0)
       expect(onReady).not.toHaveBeenCalled()
     } finally {
       await nats.startServer()
@@ -106,6 +108,7 @@ describe('startNatsInBackground', () => {
     const startup = start({ log: spyLog(), onReady })
 
     await expect(startup.done).rejects.toThrow(NatsSetupError)
+    await expect(startup.done).rejects.toThrow(StartupCheckFailedError)
     await expect(startup.done).rejects.toThrow('Stream LOGISTICS_EVENTS not found. Run `pnpm nats:setup` first.')
     expect(onReady).not.toHaveBeenCalled()
     expect(startup.connection()).toBeUndefined()
@@ -125,18 +128,49 @@ describe('startNatsInBackground', () => {
     await expect(startup.done).rejects.toThrow('has an outdated config (max_deliver is 5, expected -1)')
   })
 
-  it('retries other errors of the checks and of onReady, as NATS not being usable yet', async () => {
+  it('ends with any StartupCheckFailedError of a service check, without calling onReady', async () => {
+    await setupNats(nats.jsm)
+    const onReady = vi.fn()
+    const failed = new StartupCheckFailedError('the database was lost')
+    const startup = start({ log: spyLog(), verify: () => Promise.reject(failed), onReady })
+
+    await expect(startup.done).rejects.toBe(failed)
+    expect(onReady).not.toHaveBeenCalled()
+  })
+
+  it('retries other errors of the checks and of onReady, logged with the error and the step, not as waiting for NATS', async () => {
     await setupNats(nats.jsm)
     const log = spyLog()
-    const verify = vi.fn().mockRejectedValueOnce(new Error('JetStream not ready')).mockResolvedValue(undefined)
-    const onReady = vi.fn().mockRejectedValueOnce(new Error('consumer info timed out')).mockResolvedValue(undefined)
-    const startup = start({ log, verify, onReady })
+    const checkError = Object.assign(new Error('Database unavailable'), { name: 'DatabaseUnavailableError' })
+    const readyError = new Error('consumer info timed out')
+    const verify = vi.fn().mockRejectedValueOnce(checkError).mockResolvedValue(undefined)
+    const onReady = vi.fn().mockRejectedValueOnce(readyError).mockResolvedValue(undefined)
+    const startup = start({ log, verify, onReady, timing: { retryMs: 50, waitingLogIntervalMs: 0 } })
 
     await expect(startup.done).resolves.toBe('ready')
     expect(verify).toHaveBeenCalledTimes(3)
     expect(onReady).toHaveBeenCalledTimes(2)
-    expect(log.info).toHaveBeenCalledWith({ reason: 'JetStream not ready' }, 'waiting for NATS')
+    expect(log.info).toHaveBeenCalledWith({ step: 'verify', err: checkError }, 'startup check failed, will retry')
+    expect(log.info).toHaveBeenCalledWith({ step: 'onReady', err: readyError }, 'startup check failed, will retry')
+    expect(messages(log.info, 'waiting for NATS')).toBe(0)
   })
+
+  it('throttles each retry message on its own: a failed check is logged at once after waiting for NATS', async () => {
+    await setupNats(nats.jsm)
+    const log = spyLog()
+    await nats.stopServer()
+    let startup: NatsStartup
+    const verify = vi.fn().mockRejectedValueOnce(new Error('check failed')).mockResolvedValue(undefined)
+    try {
+      startup = start({ log, verify, timing: { retryMs: 50, waitingLogIntervalMs: 60_000 } })
+      await vi.waitFor(() => expect(messages(log.info, 'waiting for NATS')).toBe(1))
+    } finally {
+      await nats.startServer()
+    }
+
+    await expect(startup.done).resolves.toBe('ready')
+    expect(messages(log.info, 'startup check failed, will retry')).toBe(1)
+  }, 30_000)
 
   it('e. stopWaiting ends the waiting at once; onReady is never called and done resolves "stopped"', async () => {
     const onReady = vi.fn()

@@ -157,6 +157,7 @@ This log records how AI was used, where it was wrong, and how I verified its out
   that an unknown shipment answers `503` instead of a misleading `404`. My follow-up idea,
   consumer lag in every response, did not hold up: lag is per consumer, not per shipment, and is
   almost never 0. I chose to expose it as an operational metric in `GET /metrics` (assignment 15.2).
+- **Startup check for a lost database** ([ADR-0017 amendment](docs/adr/0017-tracking-rebuild-by-event-replay.md)) – came from my question whether a rebuild could start automatically, which showed that Tracking would run silently without its history after losing its database. AI's first proposal compared stream sequences, which could raise a false alarm for a filtered consumer; after I asked to verify it, it was changed to the count of acked deliveries, and a test confirmed that messages outside the filter do not change that count.
 
 ## How I verify AI output
 

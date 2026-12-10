@@ -242,6 +242,9 @@ The rules are the same for every consumer and are decided in
   older or shorter than before; they say so (`rebuilding: true`), and an unknown shipment answers
   `503` instead of `404`. During the reset itself (before the replay) Tracking is stopped and does
   not answer at all ([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md)).
+- **A lost Tracking database is detected only at startup, and only when it is empty.** One emptied
+  while Tracking runs, or restored from an older backup, is not detected; run `pnpm tracking:rebuild`
+  after any restore (ADR-0017 R8).
 - **One machine, local credentials.** Passwords come from `.env`, not a secret store, and are
   visible to anyone who can inspect the containers.
 - **The two modes share ports**, so the system in compose and `pnpm dev:*` cannot run side by

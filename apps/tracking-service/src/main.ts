@@ -18,6 +18,7 @@ import { MIGRATIONS_DIR } from './db/migrations.js'
 import { createHealthChecks } from './health.js'
 import { buildApp } from './http/app.js'
 import { holdInstanceLock, type InstanceLock } from './instance-lock.js'
+import { verifyDatabaseNotLost } from './lost-database.js'
 import { createGetMetrics } from './metrics.js'
 import { shutdown, shutdownSteps, type ShutdownDeps } from './shutdown.js'
 
@@ -112,6 +113,7 @@ try {
   await app.listen({ port: config.port, host: config.host })
 
   // NATS unreachable: wait. Stream or consumer missing or outdated: exit (ADR-0006, amendment 2026-12-04).
+  // The database empty although the consumer has acked deliveries: exit (ADR-0017 R8).
   nats = startNatsInBackground({
     url: config.natsUrl,
     name: 'tracking-service',
@@ -119,6 +121,7 @@ try {
     async verify(jsm) {
       await verifyStream(jsm)
       await verifyConsumer(jsm, 'tracking')
+      await verifyDatabaseNotLost({ pool: openPool, jsm })
     },
     async onReady(nc) {
       consumer = await startTrackingConsumer({

@@ -85,6 +85,18 @@ hooks do is decided by the service that passes them. Without them `consumeEvents
 before. `resetConsumer` (delete, then `ensureConsumer`) is added for the rebuild command; services
 still only verify their consumer at startup.
 
+## Amendment 2026-12-10
+
+`startNatsInBackground` (amendment 2026-12-04) no longer stops only on a `NatsSetupError`. A new
+generic `StartupCheckFailedError` in `@tt/messaging` means "a startup check failed and waiting does
+not help": the helper ends the startup with it, and the service exits. `NatsSetupError` extends it;
+a service extends it for its own checks (Tracking's `LostDatabaseError`,
+[ADR-0017](0017-tracking-rebuild-by-event-replay.md) R8). Any other error is retried as before,
+but logged by step ([ADR-0016](0016-compose-and-service-containers.md) amendment 2026-12-10):
+a failed connect as `waiting for NATS`, an error of `verify` or `onReady` as `startup check failed,
+will retry` with the error itself, since the helper cannot know its source. The package still
+knows nothing about databases.
+
 ## Rejected alternatives
 
 - Each service talks to NATS on its own: the publish and ack rules drift between services.

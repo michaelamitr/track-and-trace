@@ -1,15 +1,16 @@
 import { JetStreamApiCodes, type JetStreamManager } from '@nats-io/jetstream'
 import { CONSUMERS, ensureConsumer, type ConsumerName } from './consumers.js'
 import { ensureStream, isApiError, LOGISTICS_STREAM } from './stream.js'
+import { StartupCheckFailedError } from './startup.js'
 
 const SETUP_HINT = 'Run `pnpm nats:setup` first.'
 
 /**
  * NATS works, but the stream or a consumer is missing or has an outdated
  * config: waiting does not help, the setup step must run (ADR-0006, amendment
- * 2026-12-04). Every other error of the checks means NATS is not usable yet.
+ * 2026-12-04). A StartupCheckFailedError, so the startup ends with it.
  */
-export class NatsSetupError extends Error {
+export class NatsSetupError extends StartupCheckFailedError {
   override name = 'NatsSetupError'
 }
 

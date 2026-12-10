@@ -1,6 +1,8 @@
 import { once } from 'node:events'
 import { createServer, type AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
+import { jetstream } from '@nats-io/jetstream'
+import { SUBJECTS } from '@tt/contracts'
 import { runMigrations, verifyNoPendingMigrations } from '@tt/db'
 import { TEST_PASSWORDS } from '@tt/db/testing'
 import { startService as spawnService, stopAllProcesses, type TestProcess } from '@tt/lifecycle/testing'
@@ -8,15 +10,21 @@ import { LOGISTICS_STREAM, publishEvent, setupNats } from '@tt/messaging'
 import { startNats, type TestNats } from '@tt/messaging/testing'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import pg from 'pg'
+import { startTrackingConsumer } from './consumer.js'
 import { MIGRATIONS_DIR } from './db/migrations.js'
+import { findRebuildMarker, insertRebuildMarker } from './db/rebuild-state.js'
 import { INSTANCE_LOCK_KEY, tryInstanceLock } from './instance-lock.js'
 import { parcel, registered, SHIPMENT_ID } from './test-events.js'
 import {
   clearTables,
+  memoryLog,
+  publish,
   quarantinedEvents,
   readModel,
   receivedMessages,
   startTestDatabase,
+  TEST_TIMING,
+  waitUntilAcked,
   type TestDatabase,
 } from './test-support.js'
 
@@ -417,6 +425,121 @@ describe('running service', () => {
       timeout: 10_000,
     })
   }, 60_000)
+})
+
+describe('lost database (ADR-0017 R8)', () => {
+  const LOST =
+    `Tracking's database is empty, but consumer tracking has already acked 1 delivery: ` +
+    `Tracking's data was lost. Run pnpm tracking:rebuild, see RUNBOOK.md, Restoring or losing Tracking's database.`
+
+  /** The "tracking" consumer acks what is published, in this process; nothing else runs. */
+  async function consumeInProcess(publishMessages: () => Promise<void>) {
+    await setupNats(nats.jsm)
+    const consumer = await startTrackingConsumer({
+      js: jetstream(nats.nc),
+      pool: db.pool,
+      log: memoryLog().log,
+      timing: TEST_TIMING,
+    })
+    try {
+      await publishMessages()
+      await waitUntilAcked(nats)
+    } finally {
+      await consumer.stop()
+    }
+  }
+
+  /** One message processed and acked, then the database is emptied: a lost database. */
+  async function loseDatabase() {
+    await consumeInProcess(() => publish(nats, registered('2026-10-28T08:00:00Z')))
+    expect(await receivedMessages(db.pool)).toHaveLength(1)
+    await clearTables(db.owner)
+    expect((await consumerInfo()).ack_floor.consumer_seq).toBe(1)
+  }
+
+  it('refuses to start with exit 1 when the database is empty but the consumer has acked a delivery', async () => {
+    await loseDatabase()
+    // Would be consumed if the consumer started.
+    await publish(nats, parcel('parcel.accepted', '2026-10-28T08:15:00Z'))
+
+    const { code, output } = await startServiceExpectingFailure({ TRACKING_DATABASE_URL: db.serviceUrl, NATS_URL: nats.url })
+
+    expect(code).toBe(1)
+    expect(output).toMatch(/"level":60.*"msg":"startup failed"/)
+    expect(output).toContain(LOST)
+    expect(output).toContain('cleanup after a failed start complete')
+    expect(output).not.toContain('NATS connected and verified')
+    expect(output).not.toContain(SERVICE_PASSWORD)
+    expect(output).not.toContain(db.serviceUrl)
+    // The consumer never started: nothing written, nothing acked.
+    expect(await receivedMessages(db.pool)).toEqual([])
+    const info = await consumerInfo()
+    expect(info.ack_floor.consumer_seq).toBe(1)
+    expect(info.num_pending).toBe(1)
+  })
+
+  it('starts with an empty database and a fresh consumer, also after messages outside its filter', async () => {
+    await setupNats(nats.jsm)
+    await nats.js.publish(SUBJECTS.slaBreached, '{}')
+
+    const service = await startReadyService()
+
+    const { seq } = await publishEvent(nats.js, registered('2026-10-28T08:00:00Z'))
+    await vi.waitFor(async () => expect((await consumerInfo()).ack_floor.stream_seq).toBe(seq), { timeout: 10_000 })
+    expect(await receivedMessages(db.pool)).toHaveLength(1)
+    expect(service.output()).not.toContain(LOST)
+  })
+
+  it('starts with an empty database and an acked delivery while the rebuild marker exists', async () => {
+    // Without the marker this state is refused (first test).
+    await loseDatabase()
+    await insertRebuildMarker(db.owner)
+
+    const service = await startReadyService()
+
+    expect(service.output()).not.toContain(LOST)
+    // Caught up with the stream: the marker is deleted as after a replay.
+    await vi.waitFor(async () => expect(await findRebuildMarker(db.pool)).toBeNull(), { timeout: 10_000 })
+  })
+
+  it('logs a failing database query of the check as a failed startup check, not as waiting for NATS, and retries it', async () => {
+    await setupNats(nats.jsm)
+    // The check's query waits for this lock until the pool's statement timeout (5 s).
+    const blocker = await db.owner.connect()
+    let service: TestProcess & { url: string }
+    try {
+      await blocker.query('BEGIN')
+      await blocker.query('LOCK TABLE received_messages IN ACCESS EXCLUSIVE MODE')
+      service = await startLiveService(nats.url)
+      await vi.waitFor(() => expect(service.output()).toContain('startup check failed, will retry'), { timeout: 15_000 })
+      await blocker.query('ROLLBACK')
+    } finally {
+      blocker.release()
+    }
+
+    await vi.waitFor(() => expect(service.output()).toContain('NATS connected and verified'), { timeout: 15_000 })
+    const lines = service.output().split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line))
+    expect(lines.filter((line) => line.msg === 'startup check failed, will retry')).toMatchObject([
+      {
+        level: 30,
+        step: 'verify',
+        err: { type: 'DatabaseUnavailableError', message: expect.stringContaining('statement timeout') },
+      },
+    ])
+    expect(service.output()).not.toContain('waiting for NATS')
+    expect(service.output()).not.toContain(SERVICE_PASSWORD)
+  }, 40_000)
+
+  it('starts when the database holds only quarantine rows', async () => {
+    await consumeInProcess(() => nats.js.publish('logistics.parcel.accepted.v1', '{not json').then(() => {}))
+    expect(await receivedMessages(db.pool)).toEqual([])
+    expect(await quarantined()).toHaveLength(1)
+    expect((await consumerInfo()).ack_floor.consumer_seq).toBe(1)
+
+    const service = await startReadyService()
+
+    expect(service.output()).not.toContain(LOST)
+  })
 })
 
 describe('instance lock (ADR-0017 R2)', () => {

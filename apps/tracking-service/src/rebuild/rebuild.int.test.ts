@@ -1,6 +1,8 @@
+import { once } from 'node:events'
+import { createServer, type AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { jetstream } from '@nats-io/jetstream'
-import { startProcess, stopAllProcesses } from '@tt/lifecycle/testing'
+import { startProcess, startService, stopAllProcesses } from '@tt/lifecycle/testing'
 import { LOGISTICS_STREAM, setupNats, type ConsumeHandle } from '@tt/messaging'
 import { startNats, type TestNats } from '@tt/messaging/testing'
 import type pg from 'pg'
@@ -8,6 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { startTrackingConsumer } from '../consumer.js'
 import { findRebuildMarker, insertRebuildMarker } from '../db/rebuild-state.js'
 import { holdInstanceLock, tryInstanceLock, type InstanceLock } from '../instance-lock.js'
+import { verifyDatabaseNotLost } from '../lost-database.js'
 import { parcel, registered, SHIPMENT_ID } from '../test-events.js'
 import {
   clearTables,
@@ -57,9 +60,15 @@ afterEach(async () => {
   held = null
 })
 
-/** Tracking as main.ts runs it: the instance lock first, then the consumer paused by it. */
+/** Tracking as main.ts runs it: the instance lock first, the check of ADR-0017 R8, then the consumer paused by the lock. */
 async function startTracking(): Promise<void> {
   const lock = await holdInstanceLock({ connectionString: db.serviceUrl, log: logged.log, onTakenByOther: () => {} })
+  try {
+    await verifyDatabaseNotLost({ pool: db.pool, jsm: nats.jsm })
+  } catch (err) {
+    await lock.release()
+    throw err
+  }
   const consumer = await startTrackingConsumer({
     js: jetstream(nats.nc),
     pool: db.pool,
@@ -122,6 +131,23 @@ function devMode(compose = fakeCompose()) {
       if (line.includes('Start Tracking now (pnpm dev:tracking)')) void startTracking()
     },
   }
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer().listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as AddressInfo
+  server.close()
+  await once(server, 'close')
+  return port
+}
+
+/** The real main.ts in its own process. */
+async function startMain() {
+  return startService({
+    cwd: PACKAGE_DIR,
+    env: { TRACKING_DATABASE_URL: db.serviceUrl, NATS_URL: nats.url, TRACKING_PORT: String(await freePort()) },
+  })
 }
 
 const streamMessageCount = async () => (await nats.jsm.streams.info(LOGISTICS_STREAM.name)).state.messages
@@ -198,11 +224,17 @@ describe('AC-05: rebuild by event replay', () => {
     expect(logged.lines.filter((line) => line.msg === 'rebuild finished: caught up with the stream')).toHaveLength(1)
   }, 60_000)
 
-  it('rebuilds a lost database: nothing to compare, the read model is back', async () => {
+  it('rebuilds a lost database: Tracking refuses to start before, nothing to compare, the read model is back', async () => {
     const before = await processedJourney()
     await stopTracking()
     // The database is lost and migrated again: empty tables.
     await clearTables(db.owner)
+
+    // ADR-0017 R8: main.ts refuses to start on it.
+    const refused = await startMain()
+    expect((await refused.exited).code).toBe(1)
+    expect(refused.output()).toContain("Tracking's data was lost. Run pnpm tracking:rebuild")
+    await expect(startTracking()).rejects.toThrow("Tracking's data was lost")
 
     const { code, output } = await rebuild()
 
@@ -210,6 +242,12 @@ describe('AC-05: rebuild by event replay', () => {
     expect(output).toContain('4. The read model is empty (for example a lost database): nothing to compare afterwards.')
     expect(output).toContain(`Nothing to compare. Rebuilt read model: ${describeSize(before.readModel)}.`)
     expect(await readReadModel(db.pool)).toEqual(before.readModel)
+
+    // Restored: main.ts starts again (after the in-process Tracking has released the lock).
+    await stopTracking()
+    const main = await startMain()
+    await vi.waitFor(() => expect(main.output()).toContain('NATS connected and verified'), { timeout: 15_000 })
+    expect(main.output()).not.toContain('data was lost')
   }, 60_000)
 
   it('reports a difference and exits with 1', async () => {

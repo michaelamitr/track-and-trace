@@ -54,10 +54,12 @@ not healthy, or wrong passwords in `.env`) and run `docker compose up -d` again.
 
 | Log message | Meaning |
 |---|---|
-| `waiting for NATS` (info, about every 30 s) | NATS is unreachable or JetStream does not answer yet. The service stays up and keeps trying. |
+| `waiting for NATS` (info, about every 30 s, `step: "connect"`) | NATS is unreachable or JetStream does not answer yet. The service stays up and keeps trying. |
+| `startup check failed, will retry` (info, about every 30 s, `step: "verify"` or `"onReady"`) | NATS is connected, but a startup check or starting the NATS work failed for a reason that may pass. `err` says what failed: for example `DatabaseUnavailableError` when Tracking's database does not answer its lost-database check, or a NATS timeout. The service stays up and keeps trying. |
 | `NATS connected and verified` | The stream (and consumer) are as declared; the service starts its NATS work. |
 | `startup failed` with "Run `pnpm nats:setup` first." | NATS works, but the stream or the consumer is missing or outdated. The process exits and Docker restarts it in a loop. Run `docker compose up -d nats-setup` (or `pnpm nats:setup` in development). |
 | `startup failed` with "Run pnpm db:migrate first." | A migration is pending. Run `docker compose up -d shipment-migrate` or `tracking-migrate`. |
+| `startup failed` with "Tracking's data was lost. Run pnpm tracking:rebuild" | Tracking's database is empty, but its consumer has already acked deliveries. Docker restarts it in a loop. See [Restoring or losing Tracking's database](#restoring-or-losing-trackings-database). |
 
 ## NATS outage
 
@@ -258,6 +260,30 @@ running, it finishes by itself, and `rebuilding` turns `false`; the comparison i
 snapshot was only in memory. If Tracking is not running, start it. A message naked for a later
 delivery (ADR-0015 rule 3) is not counted as pending, so it can reach the quarantine shortly after
 the rebuild reported "done".
+
+## Restoring or losing Tracking's database
+
+`tracking_db` is derived from the stream ([ADR-0014](docs/adr/0014-tracking-stores-every-message.md)),
+except the quarantine. The rules:
+
+- **Never restore or empty `tracking_db` while Tracking runs.** Stop it first
+  (`docker compose stop tracking-service`, or Ctrl+C on `pnpm dev:tracking`).
+- **After a lost database or any restore, run `pnpm tracking:rebuild`** (above). A backup is older
+  than the consumer's position: the events in between would be missing, and nothing detects it.
+
+Tracking refuses to start on an empty database when its consumer has already acked deliveries
+([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md) R8). The log shows `startup failed`
+(level 60) with:
+
+```text
+Tracking's database is empty, but consumer tracking has already acked 42 deliveries: Tracking's data was lost. Run pnpm tracking:rebuild, see RUNBOOK.md, Restoring or losing Tracking's database.
+```
+
+In compose, `docker compose ps` then shows `tracking-service` restarting again and again
+(`restart: unless-stopped`) until the rebuild has run; HTTP answers only for a moment after each
+start. `pnpm tracking:rebuild` stops the container, rebuilds and starts it again. Not detected:
+a database emptied while Tracking runs (only the next start checks, and only while it is still
+empty) and a restore of an older backup (not empty).
 
 ## Shipments waiting for registration
 
