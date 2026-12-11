@@ -17,12 +17,13 @@ Options:
   --delay <ms>          pause between two sends (default 200)
   --late-delay <ms>     pause before the late scan of "late" (default 2000)
   --max-attempts <n>    attempts per request on 500, 503 or a network error (default ${DEFAULT_RETRY.maxAttempts})
-  --timeout <s>         wait at most this long for readiness, for Tracking and SLA Monitoring, and
-                        for an SLA status in sla-resolved (default 60)
+  --timeout <s>         wait at most this long for readiness, for Tracking, SLA Monitoring and
+                        Notification, and for an SLA status in sla-resolved (default 60)
   --shipment-url <url>        or SHIPMENT_URL        (default http://127.0.0.1:3001)
   --scan-ingestion-url <url>  or SCAN_INGESTION_URL  (default http://127.0.0.1:3002)
   --tracking-url <url>        or TRACKING_URL        (default http://127.0.0.1:3003)
   --sla-url <url>             or SLA_URL             (default http://127.0.0.1:3004)
+  --notification-url <url>    or NOTIFICATION_URL    (default http://127.0.0.1:3005)
 
 sla-breach and sla-resolved need a short SLA_GRACE_PERIOD in SLA Monitoring (compose: PT10S).
   -h, --help
@@ -61,6 +62,7 @@ async function main(argv: string[]): Promise<number> {
       'scan-ingestion-url': { type: 'string' },
       'tracking-url': { type: 'string' },
       'sla-url': { type: 'string' },
+      'notification-url': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   })
@@ -75,6 +77,7 @@ async function main(argv: string[]): Promise<number> {
       values['scan-ingestion-url'] ?? process.env.SCAN_INGESTION_URL ?? 'http://127.0.0.1:3002',
     tracking: values['tracking-url'] ?? process.env.TRACKING_URL ?? 'http://127.0.0.1:3003',
     sla: values['sla-url'] ?? process.env.SLA_URL ?? 'http://127.0.0.1:3004',
+    notification: values['notification-url'] ?? process.env.NOTIFICATION_URL ?? 'http://127.0.0.1:3005',
   }
   const timeoutMs = positiveInt('timeout', values.timeout, 60) * 1000
   const common = {

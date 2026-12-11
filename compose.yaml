@@ -33,6 +33,8 @@ services:
       TRACKING_SERVICE_PASSWORD: ${TRACKING_SERVICE_PASSWORD:?Set TRACKING_SERVICE_PASSWORD in .env}
       SLA_OWNER_PASSWORD: ${SLA_OWNER_PASSWORD:?Set SLA_OWNER_PASSWORD in .env}
       SLA_SERVICE_PASSWORD: ${SLA_SERVICE_PASSWORD:?Set SLA_SERVICE_PASSWORD in .env}
+      NOTIFICATION_OWNER_PASSWORD: ${NOTIFICATION_OWNER_PASSWORD:?Set NOTIFICATION_OWNER_PASSWORD in .env}
+      NOTIFICATION_SERVICE_PASSWORD: ${NOTIFICATION_SERVICE_PASSWORD:?Set NOTIFICATION_SERVICE_PASSWORD in .env}
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
@@ -91,6 +93,18 @@ services:
     command: ["node", "--import", "tsx", "src/db/migrate-cli.ts", "up"]
     environment:
       SLA_MIGRATIONS_DATABASE_URL: postgres://sla_owner:${SLA_OWNER_PASSWORD:?Set SLA_OWNER_PASSWORD in .env}@postgres:5432/sla_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  notification-migrate:
+    build:
+      context: .
+      dockerfile: apps/notification-service/Dockerfile
+    command: ["node", "--import", "tsx", "src/db/migrate-cli.ts", "up"]
+    environment:
+      NOTIFICATION_MIGRATIONS_DATABASE_URL: postgres://notification_owner:${NOTIFICATION_OWNER_PASSWORD:?Set NOTIFICATION_OWNER_PASSWORD in .env}@postgres:5432/notification_db
     depends_on:
       postgres:
         condition: service_healthy
@@ -192,6 +206,29 @@ services:
     healthcheck:
       <<: *service-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3004/health/ready"]
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: apps/notification-service/Dockerfile
+    environment:
+      NOTIFICATION_DATABASE_URL: postgres://notification_service:${NOTIFICATION_SERVICE_PASSWORD:?Set NOTIFICATION_SERVICE_PASSWORD in .env}@postgres:5432/notification_db
+      NATS_URL: nats://nats:4222
+      HOST: 0.0.0.0
+      NOTIFICATION_PORT: "3005"
+    ports:
+      - "127.0.0.1:3005:3005"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      notification-migrate:
+        condition: service_completed_successfully
+      nats-setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      <<: *service-healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3005/health/ready"]
 
 volumes:
   nats-data:

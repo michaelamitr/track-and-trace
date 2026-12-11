@@ -26,7 +26,9 @@ export type Registration = {
 
 export type SlaStatus = 'MET' | 'BREACHED' | 'RESOLVED'
 
-/** What Tracking and SLA Monitoring must show for the shipment once all its events are processed. */
+export type NotificationType = 'DELIVERED' | 'SLA_BREACHED'
+
+/** What Tracking, SLA Monitoring and Notification must show for the shipment once all its events are processed. */
 export type Expectation = {
   status: 'DELIVERED' | 'REGISTERED'
   historyEntries: number
@@ -35,6 +37,8 @@ export type Expectation = {
   sla: SlaStatus
   /** The incident's reason, when one is expected. */
   slaReason?: 'NOT_DELIVERED_IN_TIME'
+  /** GET /notifications/:id: exactly one SENT notification of each of these types and nothing else (AC-02, AC-08). */
+  notifications: readonly NotificationType[]
 }
 
 export type PlannedShipment = {
@@ -132,12 +136,14 @@ function dueNow(now: Date): string {
   return toIsoUtc(Math.floor(now.getTime() / 1000) * 1000)
 }
 
+const DELIVERED_ONLY: readonly NotificationType[] = ['DELIVERED']
+
 const EXPECTATIONS: Record<ScenarioName, Expectation> = {
-  normal: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
-  duplicate: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
-  'out-of-order': { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
-  late: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES + 1, afterDeliveryAnomalies: 0, sla: 'MET' },
-  many: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET' },
+  normal: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET', notifications: DELIVERED_ONLY },
+  duplicate: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET', notifications: DELIVERED_ONLY },
+  'out-of-order': { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET', notifications: DELIVERED_ONLY },
+  late: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES + 1, afterDeliveryAnomalies: 0, sla: 'MET', notifications: DELIVERED_ONLY },
+  many: { status: 'DELIVERED', historyEntries: NORMAL_HISTORY_ENTRIES, afterDeliveryAnomalies: 0, sla: 'MET', notifications: DELIVERED_ONLY },
   // AC-08: registered only.
   'sla-breach': {
     status: 'REGISTERED',
@@ -145,9 +151,16 @@ const EXPECTATIONS: Record<ScenarioName, Expectation> = {
     afterDeliveryAnomalies: 0,
     sla: 'BREACHED',
     slaReason: 'NOT_DELIVERED_IN_TIME',
+    notifications: ['SLA_BREACHED'],
   },
-  // Registration + the late-reported on-time delivery.
-  'sla-resolved': { status: 'DELIVERED', historyEntries: 2, afterDeliveryAnomalies: 0, sla: 'RESOLVED' },
+  // Registration + the late-reported on-time delivery. The breach notification stays (no correction, ADR-0019).
+  'sla-resolved': {
+    status: 'DELIVERED',
+    historyEntries: 2,
+    afterDeliveryAnomalies: 0,
+    sla: 'RESOLVED',
+    notifications: ['SLA_BREACHED', 'DELIVERED'],
+  },
 }
 
 function plannedShipment(name: ScenarioName, index: number, options: PlanOptions): PlannedShipment {

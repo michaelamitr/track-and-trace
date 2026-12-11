@@ -14,7 +14,7 @@ async function setup(stubOptions: Partial<Parameters<typeof startStub>[0]> = {})
   stub = await startStub({ now: clock.now, ...stubOptions })
   const lines: string[] = []
   const options: RunOptions = {
-    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url, sla: stub.url },
+    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url, sla: stub.url, notification: stub.url },
     delayMs: 100,
     slaTimeoutMs: 30_000,
     retry: { maxAttempts: 4, baseDelayMs: 100 },

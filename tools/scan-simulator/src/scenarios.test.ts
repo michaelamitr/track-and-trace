@@ -26,7 +26,13 @@ describe('planScenario', () => {
     const offsets = scans.map((s) => s.offsetSeconds)
     expect(offsets).toEqual([...offsets].sort((a, b) => a - b))
     expect(new Set(offsets).size).toBe(offsets.length)
-    expect(p.shipments[0]!.expected).toEqual({ status: 'DELIVERED', historyEntries: 5, afterDeliveryAnomalies: 0, sla: 'MET' })
+    expect(p.shipments[0]!.expected).toEqual({
+      status: 'DELIVERED',
+      historyEntries: 5,
+      afterDeliveryAnomalies: 0,
+      sla: 'MET',
+      notifications: ['DELIVERED'],
+    })
   })
 
   it('every scan timed from the anchor happens after it (offset > 0), so the registration stays first', () => {
@@ -37,7 +43,7 @@ describe('planScenario', () => {
     }
   })
 
-  it('sla-breach: registration only, due now in whole seconds, expects BREACHED NOT_DELIVERED_IN_TIME (AC-08)', () => {
+  it('sla-breach: registration only, due now in whole seconds, expects BREACHED NOT_DELIVERED_IN_TIME and one notification (AC-08)', () => {
     const p = planScenario('sla-breach', { runId: 'run1', shipments: 1, lateDelayMs: 0, now: new Date('2026-12-07T10:00:00.750Z') })
     expect(p.steps).toEqual([{ kind: 'register', shipmentKey: 'sla-breach-1' }])
     expect(p.shipments[0]!.registration.expectedDeliveryAt).toBe('2026-12-07T10:00:00Z')
@@ -47,6 +53,7 @@ describe('planScenario', () => {
       afterDeliveryAnomalies: 0,
       sla: 'BREACHED',
       slaReason: 'NOT_DELIVERED_IN_TIME',
+      notifications: ['SLA_BREACHED'],
     })
   })
 
@@ -57,7 +64,13 @@ describe('planScenario', () => {
     const [delivery] = sentScans(p)
     expect(delivery!.scan).toMatchObject({ type: 'DELIVERED', relativeTo: 'effectiveDeadline', offsetSeconds: -5 })
     expect(p.shipments[0]!.registration.expectedDeliveryAt).toBe('2026-12-07T10:00:00Z')
-    expect(p.shipments[0]!.expected).toEqual({ status: 'DELIVERED', historyEntries: 2, afterDeliveryAnomalies: 0, sla: 'RESOLVED' })
+    expect(p.shipments[0]!.expected).toEqual({
+      status: 'DELIVERED',
+      historyEntries: 2,
+      afterDeliveryAnomalies: 0,
+      sla: 'RESOLVED',
+      notifications: ['SLA_BREACHED', 'DELIVERED'],
+    })
   })
 
   it('every physical scan has its own eventId', () => {
@@ -105,7 +118,13 @@ describe('planScenario', () => {
     expect(late.resend).toBe(false)
     expect(late.scan.offsetSeconds).toBeLessThan(delivered.scan.offsetSeconds)
     expect(late.scan.offsetSeconds).toBeGreaterThan(0)
-    expect(p.shipments[0]!.expected).toEqual({ status: 'DELIVERED', historyEntries: 6, afterDeliveryAnomalies: 0, sla: 'MET' })
+    expect(p.shipments[0]!.expected).toEqual({
+      status: 'DELIVERED',
+      historyEntries: 6,
+      afterDeliveryAnomalies: 0,
+      sla: 'MET',
+      notifications: ['DELIVERED'],
+    })
   })
 
   it('many: all registrations first, then the scans interleaved across shipments', () => {

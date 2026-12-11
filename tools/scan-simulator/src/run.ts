@@ -28,6 +28,7 @@ export type ServiceUrls = {
   scanIngestion: string
   tracking: string
   sla: string
+  notification: string
 }
 
 export type RunOptions = {

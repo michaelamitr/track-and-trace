@@ -1,6 +1,6 @@
-// `pnpm demo`: waits until the four services are ready, runs the scenarios, then polls Tracking and
-// SLA Monitoring until every shipment shows its expected result or the timeout passes, and prints a
-// report.
+// `pnpm demo`: waits until the five services are ready, runs the scenarios, then polls Tracking,
+// SLA Monitoring and Notification until every shipment shows its expected result or the timeout
+// passes, and prints a report.
 
 import { getJson, joinUrl, type Clock, type RetryPolicy } from './http.js'
 import {
@@ -10,7 +10,7 @@ import {
   type RunResult,
   type ServiceUrls,
 } from './run.js'
-import { newRunId, planScenario, type ScenarioName } from './scenarios.js'
+import { newRunId, planScenario, type Expectation, type ScenarioName } from './scenarios.js'
 
 export type DemoOptions = {
   urls: ServiceUrls
@@ -57,6 +57,28 @@ type Observed = {
   slaHttpStatus?: number | null
   sla?: string
   slaReason?: string | null
+  /** GET /notifications/:id: HTTP status and the notifications; undefined if not 200. */
+  notificationHttpStatus?: number | null
+  notifications?: ObservedNotification[]
+}
+
+type ObservedNotification = { type: string; status: string }
+
+/** Exactly one SENT notification of each expected type, and no other notification. */
+function notificationsAsExpected(expected: Expectation['notifications'], got: ObservedNotification[] | undefined): boolean {
+  return (
+    got !== undefined &&
+    got.length === expected.length &&
+    expected.every((type) => got.filter((n) => n.type === type && n.status === 'SENT').length === 1)
+  )
+}
+
+function describeNotifications(observed: Observed): string {
+  if (observed.notifications === undefined) {
+    return observed.notificationHttpStatus == null ? 'no response' : String(observed.notificationHttpStatus)
+  }
+  if (observed.notifications.length === 0) return 'none'
+  return observed.notifications.map((n) => `${n.type} ${n.status}`).join(', ')
 }
 
 export type Check = { ok: boolean; text: string }
@@ -89,6 +111,10 @@ export function checkShipment(shipment: RegisteredShipment, observed: Observed):
           },
         ]
       : []),
+    {
+      ok: notificationsAsExpected(expected.notifications, observed.notifications),
+      text: `notifications ${expected.notifications.join(' + ')}, each SENT once (got ${describeNotifications(observed)})`,
+    },
   ]
 }
 
@@ -97,7 +123,8 @@ function reachedExpected(shipment: RegisteredShipment, observed: Observed): bool
   return (
     observed.status === shipment.expected.status &&
     observed.history.length === shipment.expected.historyEntries &&
-    observed.sla === shipment.expected.sla
+    observed.sla === shipment.expected.sla &&
+    notificationsAsExpected(shipment.expected.notifications, observed.notifications)
   )
 }
 
@@ -107,8 +134,17 @@ async function observeSla(slaUrl: string, shipmentId: string, timeoutMs?: number
   return { slaHttpStatus: sla.status, sla: body?.status, slaReason: body?.incident?.reason ?? null }
 }
 
+async function observeNotifications(notificationUrl: string, shipmentId: string, timeoutMs?: number) {
+  const result = await getJson(joinUrl(notificationUrl, `/notifications/${shipmentId}`), timeoutMs)
+  const body = result.status === 200 ? (result.body as { notifications?: ObservedNotification[] }) : null
+  return { notificationHttpStatus: result.status, notifications: body?.notifications }
+}
+
 async function observe(urls: ServiceUrls, shipmentId: string, timeoutMs?: number): Promise<Observed> {
-  const sla = await observeSla(urls.sla, shipmentId, timeoutMs)
+  const sla = {
+    ...(await observeSla(urls.sla, shipmentId, timeoutMs)),
+    ...(await observeNotifications(urls.notification, shipmentId, timeoutMs)),
+  }
   const base = joinUrl(urls.tracking, `/tracking/${shipmentId}`)
   const tracking = await getJson(base, timeoutMs)
   if (tracking.status !== 200) return { trackingStatus: tracking.status, history: [], ...sla }
@@ -144,6 +180,7 @@ export async function waitForReady(options: DemoOptions): Promise<boolean> {
     ['Scan Ingestion', options.urls.scanIngestion],
     ['Tracking', options.urls.tracking],
     ['SLA Monitoring', options.urls.sla],
+    ['Notification', options.urls.notification],
   ]
   const deadline = clock.now() + options.readyTimeoutMs
   for (const [name, url] of services) {
@@ -185,6 +222,7 @@ function printShipment(out: (line: string) => void, shipment: RegisteredShipment
   } else {
     out(`  SLA: ${observed.sla}${observed.slaReason ? ` (${observed.slaReason})` : ''}`)
   }
+  out(`  notifications: ${describeNotifications(observed)}`)
   for (const check of checks) out(`  ${check.ok ? '✓' : '✗'} ${check.text}`)
 }
 
@@ -211,7 +249,7 @@ export async function runDemo(options: DemoOptions): Promise<number> {
   const shipments = results.flatMap((result) => result.shipments)
 
   out('')
-  out(`Waiting for Tracking and SLA Monitoring (at most ${options.trackingTimeoutMs} ms)…`)
+  out(`Waiting for Tracking, SLA Monitoring and Notification (at most ${options.trackingTimeoutMs} ms)…`)
   const deadline = clock.now() + options.trackingTimeoutMs
   const observed = new Map<string, Observed>()
   const pending = new Set(shipments)

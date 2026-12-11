@@ -1,7 +1,9 @@
-// A small in-process stand-in for the four services, for the tests only. One server answers
-// all routes, so all four URLs point at it. It records every request and keeps a simplified
-// Tracking read model: R1 deduplication by eventId, R2 order by occurredAt, R4/R5 delivery; and a
-// simplified SLA Monitoring: the incident is opened when GET /sla is read after the deadline.
+// A small in-process stand-in for the five services, for the tests only. One server answers
+// all routes, so all five URLs point at it. It records every request and keeps a simplified
+// Tracking read model: R1 deduplication by eventId, R2 order by occurredAt, R4/R5 delivery; a
+// simplified SLA Monitoring: the incident is opened when GET /sla is read after the deadline; and a
+// simplified Notification: one SENT notification per type, SLA_BREACHED for an incident and
+// DELIVERED for a delivery.
 
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -153,6 +155,16 @@ export async function startStub(options: StubOptions): Promise<Stub> {
       const shipment = shipments.get(slaMatch[1]!)
       if (!shipment) return reply(404, { error: { code: 'NOT_FOUND' } })
       return reply(200, slaOf(slaMatch[1]!, shipment, options))
+    }
+
+    const notificationsMatch = /^\/notifications\/([^/]+)$/.exec(path)
+    if (req.method === 'GET' && notificationsMatch) {
+      const shipmentId = notificationsMatch[1]!
+      const shipment = shipments.get(shipmentId)
+      if (!shipment) return reply(404, { error: { code: 'NOT_FOUND' } })
+      const sla = slaOf(shipmentId, shipment, options)
+      const types = [...(sla.incident ? ['SLA_BREACHED'] : []), ...(sla.deliveredAt ? ['DELIVERED'] : [])]
+      return reply(200, { shipmentId, notifications: types.map((type) => ({ type, status: 'SENT' })) })
     }
 
     const match = /^\/tracking\/([^/]+)(\/history|\/anomalies)?$/.exec(path)

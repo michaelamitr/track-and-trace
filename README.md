@@ -10,8 +10,9 @@ services communicate only through NATS JetStream and each owns its own PostgreSQ
 | Scan Ingestion | 3002 | Accepts scans and publishes `parcel.*` events ([API](docs/scan-ingestion-api.md)) |
 | Tracking | 3003 | Consumes the events and serves status, history and anomalies ([API](docs/tracking-api.md)) |
 | SLA Monitoring | 3004 | Watches delivery deadlines, opens SLA incidents and publishes `sla.breached` ([API](docs/sla-api.md)) |
+| Notification | 3005 | Sends simulated notifications of deliveries and missed deadlines, one per shipment and type ([API](docs/notification-api.md)) |
 
-Notification is planned. Each service serves its OpenAPI UI at `/docs`.
+Each service serves its OpenAPI UI at `/docs`.
 
 ## Requirements
 
@@ -24,11 +25,13 @@ Notification is planned. Each service serves its OpenAPI UI at `/docs`.
 cp .env.example .env
 ```
 
-Set your own passwords in `.env` (letters and digits only). An existing `.env` needs the SLA entries
-of `.env.example` (`SLA_OWNER_PASSWORD`, `SLA_SERVICE_PASSWORD` and, for development mode, the two
-`SLA_*DATABASE_URL`); on an existing Postgres volume, create the SLA database once as described in
-[`infra/postgres/init/03-sla.sh`](infra/postgres/init/03-sla.sh). `.env` is not committed and never
-copied into an image.
+Set your own passwords in `.env` (letters and digits only). An existing `.env` needs the SLA and
+Notification entries of `.env.example` (`SLA_OWNER_PASSWORD`, `SLA_SERVICE_PASSWORD`,
+`NOTIFICATION_OWNER_PASSWORD`, `NOTIFICATION_SERVICE_PASSWORD` and, for development mode, the
+`SLA_*DATABASE_URL` and `NOTIFICATION_*DATABASE_URL`); on an existing Postgres volume, create the
+missing databases once as described in [`infra/postgres/init/03-sla.sh`](infra/postgres/init/03-sla.sh)
+and [`infra/postgres/init/04-notification.sh`](infra/postgres/init/04-notification.sh). `.env` is not
+committed and never copied into an image.
 
 ## Run the whole system
 
@@ -39,7 +42,7 @@ docker compose ps
 
 This starts NATS and Postgres, creates the stream and the consumers (`nats-setup`, its own image
 from `packages/messaging`), runs the migrations of each database (`shipment-migrate`,
-`tracking-migrate`, `sla-migrate`) and then the four services. Compose sets
+`tracking-migrate`, `sla-migrate`, `notification-migrate`) and then the five services. Compose sets
 `SLA_GRACE_PERIOD=PT10S` (default `PT15M`) so that the demo's SLA incidents appear within seconds.
 The services are published on `127.0.0.1` only. Logs: `docker compose logs -f <service>`; more in
 [RUNBOOK.md](RUNBOOK.md).
@@ -58,7 +61,7 @@ pnpm install
 pnpm infra:up           # nats + postgres only
 pnpm nats:setup
 pnpm db:migrate
-pnpm dev:shipment       # and/or dev:scan-ingestion, dev:tracking, dev:sla
+pnpm dev:shipment       # and/or dev:scan-ingestion, dev:tracking, dev:sla, dev:notification
 ```
 
 Rebuild Tracking's database from the stream (event replay, AC-05):
@@ -71,20 +74,20 @@ pnpm tracking:rebuild --no-compose   # development mode: stop pnpm dev:tracking 
 It empties `tracking_db` (also the quarantine), lets Tracking replay the stream and compares the
 result with the old read model. Details and exit codes: [RUNBOOK.md](RUNBOOK.md#rebuilding-tracking-event-replay).
 
-Do not run both modes at the same time: they use the same ports (3001–3004). Stop the service
+Do not run both modes at the same time: they use the same ports (3001–3005). Stop the service
 containers first with
-`docker compose stop shipment-service scan-ingestion-service tracking-service sla-monitoring-service`.
+`docker compose stop shipment-service scan-ingestion-service tracking-service sla-monitoring-service notification-service`.
 For `pnpm demo` against `pnpm dev:sla`, set `SLA_GRACE_PERIOD=PT10S` in `.env`.
 
 ## Demo and simulator
 
 [`tools/scan-simulator`](tools/scan-simulator/src) is a command-line scanner and e-shop. It only
-uses the HTTP APIs (`POST /shipments`, `POST /scans`, `GET /tracking/...`, `GET /sla/...`), never a
-database or NATS. Start the system first (`docker compose up --build -d`, or development mode), then:
+uses the HTTP APIs (`POST /shipments`, `POST /scans`, `GET /tracking/...`, `GET /sla/...`,
+`GET /notifications/...`), never a database or NATS. Start the system first (`docker compose up --build -d`, or development mode), then:
 
 ```sh
 pnpm install
-pnpm demo                          # all scenarios, then checks the result in Tracking and SLA Monitoring
+pnpm demo                          # all scenarios, then checks Tracking, SLA Monitoring and Notification
 pnpm simulate <scenario> [options] # one scenario, e.g. pnpm simulate late
 pnpm simulate --help
 ```
@@ -105,8 +108,9 @@ can be repeated.
 Options: `--shipments <n>`, `--delay <ms>` between sends (default 200), `--late-delay <ms>`
 (default 2000), `--max-attempts <n>`; `pnpm demo` also accepts `--many <n>` and `--timeout <s>`
 (default 60, also the limit for `sla-resolved` to see `BREACHED`). Service URLs: `--shipment-url`,
-`--scan-ingestion-url`, `--tracking-url`, `--sla-url`, or `SHIPMENT_URL`, `SCAN_INGESTION_URL`,
-`TRACKING_URL`, `SLA_URL` (defaults `http://127.0.0.1:3001`–`3004`). The two SLA scenarios need a
+`--scan-ingestion-url`, `--tracking-url`, `--sla-url`, `--notification-url`, or `SHIPMENT_URL`,
+`SCAN_INGESTION_URL`, `TRACKING_URL`, `SLA_URL`, `NOTIFICATION_URL` (defaults
+`http://127.0.0.1:3001`–`3005`). The two SLA scenarios need a
 short grace period in SLA Monitoring (compose: `PT10S`); with the default `PT15M` they time out.
 
 How the simulator behaves:
@@ -124,11 +128,11 @@ How the simulator behaves:
   delivery is timed from the effective deadline instead; it is in the past once the shipment is
   `BREACHED`.
 
-`pnpm demo` waits for `GET /health/ready` of all four services, runs `normal`, `duplicate`,
-`out-of-order`, `late`, `many` (3 shipments), `sla-breach` and `sla-resolved`, then polls Tracking and
-SLA Monitoring until each shipment shows the expected result or the timeout passes. For each
-shipment it prints the status, last location, history (time, status, facility), anomaly counts and
-SLA status, and a ✓ or ✗ for each expectation:
+`pnpm demo` waits for `GET /health/ready` of all five services, runs `normal`, `duplicate`,
+`out-of-order`, `late`, `many` (3 shipments), `sla-breach` and `sla-resolved`, then polls Tracking,
+SLA Monitoring and Notification until each shipment shows the expected result or the timeout passes.
+For each shipment it prints the status, last location, history (time, status, facility), anomaly
+counts, SLA status and notifications, and a ✓ or ✗ for each expectation:
 
 - status `DELIVERED` (`REGISTERED` for `sla-breach`);
 - history entries: 5 (registration + 4 scans; the duplicate counts once), 6 for `late`, 1 for
@@ -136,7 +140,11 @@ SLA status, and a ✓ or ✗ for each expectation:
 - 0 after-delivery anomalies (a ✗ here usually means the host and container clocks differ by
   more than the 2-second margin);
 - SLA: `MET` for the first five scenarios (AC-09), `BREACHED` with reason `NOT_DELIVERED_IN_TIME`
-  for `sla-breach` (AC-08), `RESOLVED` for `sla-resolved`.
+  for `sla-breach` (AC-08), `RESOLVED` for `sla-resolved`;
+- notifications (`GET /notifications/:id`): exactly one `DELIVERED`, `SENT`, for the first five
+  scenarios (also `duplicate`: AC-02), exactly one `SLA_BREACHED`, `SENT`, for `sla-breach` (AC-08),
+  and `SLA_BREACHED` plus `DELIVERED`, both `SENT` and nothing else, for `sla-resolved` (the breach
+  notification stays; no correction is sent).
 
 The SLA scenarios take about 20–30 seconds with `PT10S`: the grace period plus up to one check
 interval.
@@ -154,6 +162,18 @@ pnpm tracking:rebuild
 The rebuild empties `tracking_db`, Tracking replays every event of the stream, and the comparison
 prints `identical: N shipments, M history entries, K conflicts`: the same read model as before,
 including the duplicate, out-of-order and late scans.
+
+**Demo step 8: the replay sends no notification twice.** Before the rebuild, note
+`notifications.sent` from Notification's metrics; after it, check that the number is unchanged:
+
+```sh
+curl -s http://127.0.0.1:3005/metrics   # note notifications.sent
+pnpm tracking:rebuild
+curl -s http://127.0.0.1:3005/metrics   # notifications.sent is the same
+```
+
+The rebuild recreates only the consumer `tracking` and publishes nothing, so no message reaches the
+consumer `notification` again ([ADR-0019](docs/adr/0019-notification-service.md)).
 
 ## Tests
 

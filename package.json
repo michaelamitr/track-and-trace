@@ -16,6 +16,7 @@
     "dev:scan-ingestion": "pnpm --filter @tt/scan-ingestion-service dev",
     "dev:tracking": "pnpm --filter @tt/tracking-service dev",
     "dev:sla": "pnpm --filter @tt/sla-monitoring-service dev",
+    "dev:notification": "pnpm --filter @tt/notification-service dev",
     "simulate": "pnpm --silent --filter @tt/scan-simulator simulate",
     "demo": "pnpm --silent --filter @tt/scan-simulator demo"
   },

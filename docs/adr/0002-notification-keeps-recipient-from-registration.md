@@ -29,3 +29,11 @@ Notification subscribes to `shipment.registered` and stores `shipmentId -> recip
 - `recipientId` encoded in the parcel barcode: the label is a snapshot printed at registration and
   cannot be updated, it would create a second source of truth, and scanners would carry recipient
   data they do not need. The barcode carries only the shipment identifier.
+
+## Amendment 2026-12-11: holding events until the registration arrives
+
+The open point above ("lesson 3.2") is decided in [ADR-0019](0019-notification-service.md) N2: a
+notification whose shipment is not registered yet is stored as `PENDING_RECIPIENT`, and the
+registration sends it. Every message about a shipment locks the shipment's row first, so a
+registration and a delivery processed at the same time cannot leave a notification waiting for a
+recipient that is already stored.

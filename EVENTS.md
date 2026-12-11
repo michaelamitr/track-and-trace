@@ -183,7 +183,7 @@ When it is published:
 **Resolution is not an event.** If a delivery that happened on time is reported after the breach, the
 incident is resolved (`DELIVERED_ON_TIME_LATE_DATA`, visible in
 [`GET /sla/:shipmentId`](docs/sla-api.md)), but nothing is published: consumers must accept that a
-published breach can turn out to be resolved.
+published breach can turn out to be resolved. Notification therefore sends no correction.
 
 ```json
 {
@@ -205,6 +205,23 @@ published breach can turn out to be resolved.
   }
 }
 ```
+
+## Notification as a consumer
+
+The consumer `notification` ([ADR-0019](docs/adr/0019-notification-service.md),
+[docs/notification-api.md](docs/notification-api.md)) receives three events:
+
+| Event | What Notification does |
+|---|---|
+| `shipment.registered` | Stores `recipientId` and `trackingNumber` if none are stored yet ([ADR-0002](docs/adr/0002-notification-keeps-recipient-from-registration.md)), and sends every notification of the shipment that waited for them. |
+| `parcel.delivered` | One `DELIVERED` notification per shipment, whatever the number of copies or delivery scans. |
+| `sla.breached` | One `SLA_BREACHED` notification per shipment; its message names `effectiveDeadline`. |
+
+- Idempotency is per shipment and notification type, not per `eventId`: a duplicate copy (same
+  `eventId`) and a second delivery scan (another `eventId`) are both "a notification of this type
+  exists".
+- Order does not matter: a delivery or breach before the registration waits as `PENDING_RECIPIENT`.
+- Notification publishes nothing.
 
 ## Versioning
 

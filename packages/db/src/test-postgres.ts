@@ -22,6 +22,8 @@ export const TEST_PASSWORDS = {
   tracking_service: 'testtrackingservice',
   sla_owner: 'testslaowner',
   sla_service: 'testslaservice',
+  notification_owner: 'testnotificationowner',
+  notification_service: 'testnotificationservice',
 } as const
 
 export type TestRole = keyof typeof TEST_PASSWORDS

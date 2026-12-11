@@ -3,30 +3,32 @@
 Operational procedures for Track & Trace. The rules behind them are in
 [ADR-0015](docs/adr/0015-consumer-failure-handling.md).
 
-Status: draft. The quarantine and `GET /quarantine` exist in the Tracking and SLA Monitoring
-services; Notification is planned.
+Status: draft. The quarantine and `GET /quarantine` exist in the Tracking, SLA Monitoring and
+Notification services.
 
 The `nats` commands need the [NATS CLI](https://github.com/nats-io/natscli); it is not part of the
-compose images. SQL on `tracking_db` (or `sla_db`):
+compose images. SQL on `tracking_db` (or `sla_db`, `notification_db`):
 
 ```sh
 docker compose exec postgres psql -U postgres -d tracking_db
 docker compose exec postgres psql -U postgres -d sla_db
+docker compose exec postgres psql -U postgres -d notification_db
 ```
 
 ## Containers
 
 The whole system runs with `docker compose up --build -d`
 ([ADR-0016](docs/adr/0016-compose-and-service-containers.md)). The service containers are
-`shipment-service`, `scan-ingestion-service`, `tracking-service` and `sla-monitoring-service`;
-`nats-setup` (its own image, from `packages/messaging`), `shipment-migrate`, `tracking-migrate` and
-`sla-migrate` (the service's image) run once and exit with code 0.
+`shipment-service`, `scan-ingestion-service`, `tracking-service`, `sla-monitoring-service` and
+`notification-service`; `nats-setup` (its own image, from `packages/messaging`), `shipment-migrate`,
+`tracking-migrate`, `sla-migrate` and `notification-migrate` (the service's image) run once and exit
+with code 0.
 
 ```sh
 docker compose ps -a                          # state and health of every container
 docker compose logs -f tracking-service       # follow one service
 docker compose logs --since 10m shipment-service
-docker compose logs nats-setup shipment-migrate tracking-migrate sla-migrate
+docker compose logs nats-setup shipment-migrate tracking-migrate sla-migrate notification-migrate
 ```
 
 The logs are JSON lines with `service`; `docker compose logs --no-log-prefix tracking-service | jq`
@@ -59,7 +61,7 @@ not healthy, or wrong passwords in `.env`) and run `docker compose up -d` again.
 | `startup check failed, will retry` (info, about every 30 s, `step: "verify"` or `"onReady"`) | NATS is connected, but a startup check or starting the NATS work failed for a reason that may pass. `err` says what failed: for example `DatabaseUnavailableError` when Tracking's database does not answer its lost-database check, or a NATS timeout. The service stays up and keeps trying. |
 | `NATS connected and verified` | The stream (and consumer) are as declared; the service starts its NATS work. |
 | `startup failed` with "Run `pnpm nats:setup` first." | NATS works, but the stream or the consumer is missing or outdated. The process exits and Docker restarts it in a loop. Run `docker compose up -d nats-setup` (or `pnpm nats:setup` in development). |
-| `startup failed` with "Run pnpm db:migrate first." | A migration is pending. Run `docker compose up -d shipment-migrate`, `tracking-migrate` or `sla-migrate`. |
+| `startup failed` with "Run pnpm db:migrate first." | A migration is pending. Run `docker compose up -d shipment-migrate`, `tracking-migrate`, `sla-migrate` or `notification-migrate`. |
 | `startup failed` with "Tracking's data was lost. Run pnpm tracking:rebuild" | Tracking's database is empty, but its consumer has already acked deliveries. Docker restarts it in a loop. See [Restoring or losing Tracking's database](#restoring-or-losing-trackings-database). |
 
 ## NATS outage
@@ -72,6 +74,7 @@ not healthy, or wrong passwords in `.env`) and run `docker compose up -d` again.
 | Scan Ingestion | Not ready (`503`). `POST /scans` answers `503` `DEPENDENCY_UNAVAILABLE`; scanners retry with the same `eventId`. | Ready again; scans are accepted. |
 | Tracking | Ready. Reads work, but no new events are processed (`fetching messages failed, will retry`). | The consumer continues where it stopped. |
 | SLA Monitoring | Ready. Reads work; no events are processed, the deadline scheduler is paused (no new incidents), and `sla.breached` events wait in its outbox. | The consumer continues; once it has caught up, the scheduler opens the incidents of the passed deadlines and the relay publishes the waiting events. |
+| Notification | Ready. Reads work, but no notifications are sent. | The consumer continues where it stopped and sends the notifications of the events in between. |
 
 Every service logs `NATS connection lost` once when the connection drops and
 `NATS connection restored` once when it is back. If the service was started during the outage, it
@@ -94,8 +97,7 @@ stream ([ADR-0014](docs/adr/0014-tracking-stores-every-message.md)).
 nats consumer info LOGISTICS_EVENTS tracking
 ```
 
-The consumers are `tracking`, `sla-monitoring` and `notification`. The Notification service is
-planned; until then the backlog of `notification` only grows.
+The consumers are `tracking`, `sla-monitoring` and `notification`.
 
 | Line | Meaning |
 |---|---|
@@ -132,7 +134,8 @@ curl 'http://127.0.0.1:3003/quarantine?reason=PROCESSING_FAILED'
 ```
 
 SLA Monitoring has its own: `curl 'http://127.0.0.1:3004/quarantine'`, table `quarantined_events`
-in `sla_db` with the same columns. Notification will have its own (planned).
+in `sla_db` with the same columns. Notification has its own as well:
+`curl 'http://127.0.0.1:3005/quarantine'`, table `quarantined_events` in `notification_db`.
 
 All fields are described in [tracking-api.md](docs/tracking-api.md#get-quarantine-operational). The
 same in SQL on `tracking_db`:
@@ -164,7 +167,8 @@ mark, the row stays in `quarantined_events`, and nothing checks that the message
 
 Publishing stores a new message in the stream, and every consumer of the subject receives it.
 Tracking is idempotent by `eventId`, SLA Monitoring by its state per shipment (a repeated
-registration or delivery changes nothing); Notification is planned.
+registration or delivery changes nothing), Notification by shipment and notification type (a copy,
+a redelivery or a second delivery sends nothing more, ADR-0019).
 
 ### PROCESSING_FAILED
 
@@ -381,6 +385,66 @@ at most 100 per round.
 ### Changing the grace period
 
 `SLA_GRACE_PERIOD` applies to shipments registered after the change; stored deadlines do not change.
+
+## Notifications
+
+Notification ([ADR-0019](docs/adr/0019-notification-service.md),
+[notification-api.md](docs/notification-api.md)) sends, simulated, at most one notification per
+shipment and type (`DELIVERED`, `SLA_BREACHED`). "Sent" means: the row is `SENT` and the service
+logged `notification sent` after the commit.
+
+```sh
+curl http://127.0.0.1:3005/notifications/<shipmentId>
+curl http://127.0.0.1:3005/metrics
+# {"consumer":{"name":"notification","pending":0,"ackPending":0,"redelivered":0},"notifications":{"sent":11,"pendingRecipient":0}}
+docker compose logs --no-log-prefix notification-service | jq 'select(.msg == "notification sent")'
+```
+
+| What you see | Meaning |
+|---|---|
+| `404` for a shipment | Notification has processed no event of it: check `consumer.pending` (a backlog), the `shipmentId`, and `GET /quarantine`. |
+| `200` with `"notifications": []` | The shipment is known (usually registered), but not delivered and not breached yet. |
+| A notification `PENDING_RECIPIENT` | Its delivery or breach was processed before the registration. It is sent when the registration arrives. |
+| `SENT` in the database but no `notification sent` line | The process ended between the commit and the log line (ADR-0019). The notification is not sent again. |
+
+Sent notifications are never deleted or changed, also when an SLA incident is resolved later (no
+correction is sent).
+
+### Pending recipients
+
+`pendingRecipient` in `GET /metrics` above 0 for a few seconds is normal (a registration that is
+still on its way, or a backlog). Pending for minutes without a backlog means that the registration
+never reached Notification. The waiting notifications, on `notification_db`:
+
+```sql
+SELECT shipment_id, type, source_event_id, created_at
+  FROM notifications
+ WHERE status = 'PENDING_RECIPIENT'
+ ORDER BY created_at;
+```
+
+Then check, in this order: `GET /shipments/:shipmentId` in Shipment (`404`: never registered, the
+scan or breach has a wrong `shipmentId`); Shipment's unpublished outbox rows (see
+[Shipments waiting for registration](#shipments-waiting-for-registration)); `GET /quarantine` of
+Notification for the `shipment.registered`. The notification is sent by itself once the registration
+is processed; nothing needs to be done in `notification_db`.
+
+### The first start
+
+The consumer `notification` reads the whole stream, so the first start of Notification sends a
+notification for every delivery and breach already in it (ADR-0019 N3). On a stream with history,
+expect many `notification sent` lines and a falling `consumer.pending`.
+
+### Demo step 8: a replay sends nothing twice
+
+`pnpm tracking:rebuild` recreates only the consumer `tracking` and publishes nothing, so
+Notification receives no message again:
+
+```sh
+curl -s http://127.0.0.1:3005/metrics | jq .notifications.sent   # note the number
+pnpm tracking:rebuild
+curl -s http://127.0.0.1:3005/metrics | jq .notifications.sent   # the same number
+```
 
 ## To be added in later lessons
 

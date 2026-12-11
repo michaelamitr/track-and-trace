@@ -9,7 +9,7 @@ service); Scan Ingestion has none
 ([ADR-0010](docs/adr/0010-scan-ingestion-publishing.md)). There are no
 synchronous calls between services.
 
-Status: draft – parts marked (planned) are not implemented yet.
+Status: draft.
 
 ## Diagram
 
@@ -26,7 +26,7 @@ flowchart TB
   NO["Notification<br/>simulated messages"]
   TRDB[("tracking_db<br/>received messages (inbox), read model, quarantine")]
   SLADB[("sla_db<br/>deadlines, incidents, outbox, quarantine")]
-  NODB[("notification_db<br/>recipients, notifications, inbox, quarantine")]
+  NODB[("notification_db<br/>recipients, notifications, quarantine")]
 
   ESHOP -- "POST /shipments" --> SH
   SCAN -- "POST /scans" --> SI
@@ -58,7 +58,7 @@ its own database.
 
 ## Services
 
-(planned, phase 2–5) – except:
+All five services are implemented:
 
 - the Shipment service, implemented in [apps/shipment-service](apps/shipment-service/src):
   `POST /shipments`, `GET /shipments/:shipmentId`, health endpoints, and publishing through a
@@ -81,7 +81,14 @@ its own database.
   service runs only while its consumer has caught up with the stream; `GET /sla/:shipmentId`,
   `GET /quarantine`, `GET /metrics` and health endpoints ([docs/sla-api.md](docs/sla-api.md),
   [ADR-0018](docs/adr/0018-sla-monitoring.md)). Database `sla_db` (roles `sla_owner` and
-  `sla_service`).
+  `sla_service`);
+- the Notification service, implemented in [apps/notification-service](apps/notification-service/src):
+  stores the recipient from the registration, sends (simulated) at most one notification per
+  shipment and type, keeps one `PENDING_RECIPIENT` until the registration arrives, and serializes
+  the messages of a shipment with a row lock; `GET /notifications/:shipmentId`, `GET /quarantine`,
+  `GET /metrics` and health endpoints ([docs/notification-api.md](docs/notification-api.md),
+  [ADR-0019](docs/adr/0019-notification-service.md)). Database `notification_db` (roles
+  `notification_owner` and `notification_service`); no outbox, it publishes nothing.
 
 | Service        | Input                              | Owns (database)                    | Publishes                 |
 | -------------- | ---------------------------------- | ---------------------------------- | ------------------------- |
@@ -89,7 +96,7 @@ its own database.
 | Scan ingestion (implemented) | `POST /scans`        | no database                        | the four `parcel.*` events |
 | Tracking (implemented) | NATS, `GET /tracking/...`  | received messages (also the inbox), read model, quarantine | nothing      |
 | SLA monitoring (implemented) | NATS + its own deadline scheduler | deadlines and deliveries per shipment, incidents, outbox, quarantine | `sla.breached` |
-| Notification   | NATS                               | recipients, notifications, inbox, quarantine | nothing                   |
+| Notification (implemented) | NATS, `GET /notifications/...` | recipients per shipment, notifications, quarantine | nothing |
 
 ## Shared packages
 
@@ -126,7 +133,9 @@ consumer ([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md)).
 
 ## Processing guarantees
 
-- At-least-once delivery; consumers are idempotent by `eventId` (inbox; planned in Notification).
+- At-least-once delivery; consumers are idempotent. Notification keeps no message log either: at
+  most one notification per shipment and type (`UNIQUE`), so a copy, a redelivery or a second
+  delivery scan changes nothing ([ADR-0019](docs/adr/0019-notification-service.md)).
   SLA monitoring keeps no message log: every message is idempotent on its state per shipment (a
   repeated registration changes nothing, only an earlier delivery counts,
   [ADR-0018](docs/adr/0018-sla-monitoring.md)). In Tracking the `received_messages` table is the inbox: it
@@ -136,8 +145,8 @@ consumer ([ADR-0017](docs/adr/0017-tracking-rebuild-by-event-replay.md)).
   ([ADR-0014](docs/adr/0014-tracking-stores-every-message.md)).
 - The stream and `tracking_db` must always be reset together, because stream sequences restart
   with a new stream (ADR-0014).
-- A consumer ACKs a message only after its database transaction commits. Implemented in Tracking and
-  SLA monitoring.
+- A consumer ACKs a message only after its database transaction commits. Implemented in Tracking,
+  SLA monitoring and Notification.
 - A producer with a database writes its events to an outbox in the same transaction as its
   data; a relay inside the service publishes them (ADR-0009). Implemented in Shipment and SLA
   monitoring, both with `@tt/outbox`.
@@ -195,7 +204,8 @@ The rules are the same for every consumer and are decided in
 - The quarantine of Tracking is `quarantined_events`. Operators list it with
   [`GET /quarantine`](docs/tracking-api.md#get-quarantine-operational); reprocessing is a manual
   procedure ([RUNBOOK.md](RUNBOOK.md)). SLA monitoring has its own `quarantined_events` and
-  [`GET /quarantine`](docs/sla-api.md#get-quarantine-operational); Notification will have its own.
+  [`GET /quarantine`](docs/sla-api.md#get-quarantine-operational); Notification has its own too
+  ([notification-api.md](docs/notification-api.md#get-quarantine-operational)).
 - Shutdown of every service (`SIGTERM`, `SIGINT`): stop taking messages, let the message in
   progress finish, close HTTP and the connections, in at most 8 seconds. A message waiting for the
   database is not acked; NATS delivers it again after the restart.
@@ -214,11 +224,12 @@ The rules are the same for every consumer and are decided in
 | `nats` | `nats:2.14-alpine`, JetStream on volume `nats-data` | – | – |
 | `postgres` | `postgres:18-alpine`, volume `postgres-data`, roles and databases from `infra/postgres/init` | – | – |
 | `nats-setup` | [`packages/messaging/Dockerfile`](packages/messaging/Dockerfile): only `@tt/messaging` and its dependencies, runs `setupNats` | `nats` healthy | none (one-off) |
-| `shipment-migrate` / `tracking-migrate` / `sla-migrate` | the service's image, runs its migrations as `*_owner` | `postgres` healthy | none (one-off) |
+| `shipment-migrate` / `tracking-migrate` / `sla-migrate` / `notification-migrate` | the service's image, runs its migrations as `*_owner` | `postgres` healthy | none (one-off) |
 | `shipment-service` | [`apps/shipment-service/Dockerfile`](apps/shipment-service/Dockerfile) | `postgres`, `shipment-migrate`, `nats-setup` | `unless-stopped` |
 | `scan-ingestion-service` | [`apps/scan-ingestion-service/Dockerfile`](apps/scan-ingestion-service/Dockerfile) | `nats-setup` | `unless-stopped` |
 | `tracking-service` | [`apps/tracking-service/Dockerfile`](apps/tracking-service/Dockerfile) | `postgres`, `tracking-migrate`, `nats-setup` | `unless-stopped` |
 | `sla-monitoring-service` | [`apps/sla-monitoring-service/Dockerfile`](apps/sla-monitoring-service/Dockerfile); `SLA_GRACE_PERIOD=PT10S` for the demo | `postgres`, `sla-migrate`, `nats-setup` | `unless-stopped` |
+| `notification-service` | [`apps/notification-service/Dockerfile`](apps/notification-service/Dockerfile) | `postgres`, `notification-migrate`, `nats-setup` | `unless-stopped` |
 
 - Each service image is `node:24-alpine` with the service, the workspace packages it imports and
   their production dependencies, run as `node --import tsx src/main.ts` by the user `node`.
@@ -226,11 +237,11 @@ The rules are the same for every consumer and are decided in
   the passwords in `.env`; each container gets only what it needs (a migrate container only its
   owner URL, a service only its runtime-role URL). No secret is in an image.
 - The container health check is the service's `GET /health/ready` (ADR-0012). Ports are published
-  on `127.0.0.1` only (3001–3004; NATS 4222 and 8222, Postgres 5432).
+  on `127.0.0.1` only (3001–3005; NATS 4222 and 8222, Postgres 5432).
 - Startup: HTTP first; the NATS connection is made in the background and retried without a limit.
   NATS unreachable → wait (logged at most about every 30 s); stream or consumer missing or outdated
   → exit. Only once connected and verified does Tracking start consuming, Shipment start its outbox
-  relay, SLA monitoring start consuming and its relay, and Scan Ingestion accept scans. An unreachable Postgres or a pending migration still
+  relay, SLA monitoring start consuming and its relay, Notification start consuming, and Scan Ingestion accept scans. An unreachable Postgres or a pending migration still
   ends the process; the restart policy starts it again.
 - Every service logs a lost and a restored NATS connection once each.
 - Development mode: `pnpm infra:up` starts only `nats` and `postgres`; the services run on the host
@@ -246,12 +257,12 @@ The rules are the same for every consumer and are decided in
   `compose up`, the services are not started; run `docker compose up -d` again.
 - **The NATS setup is verified once**, after the first connection. A stream deleted later is
   noticed by Scan Ingestion's readiness and failed publishes and fetches, not by an exit.
-- **Waiting looks healthy for Shipment, Tracking and SLA monitoring.** A service started while NATS is down is
-  ready (its database works) although Tracking and SLA monitoring do not consume and Shipment's outbox grows; only
+- **Waiting looks healthy for Shipment, Tracking, SLA monitoring and Notification.** A service started while NATS is down is
+  ready (its database works) although the consumers do not consume and Shipment's outbox grows; only
   `checks.nats` and the logs show it (ADR-0012).
 - **No orchestrator.** Docker restarts a container that exits, not one that is unhealthy. There is
-  one instance per service; for Tracking an advisory lock enforces it. SLA monitoring would be safe
-  with two instances (ADR-0018).
+  one instance per service; for Tracking an advisory lock enforces it. SLA monitoring and
+  Notification would be safe with two instances (ADR-0018, ADR-0019).
 - **Reads are incomplete during a rebuild.** While Tracking replays the stream, its answers can be
   older or shorter than before; they say so (`rebuilding: true`), and an unknown shipment answers
   `503` instead of `404`. During the reset itself (before the replay) Tracking is stopped and does
@@ -272,6 +283,17 @@ The rules are the same for every consumer and are decided in
   reported after the breach resolves the incident; the `sla.breached` already published stays.
 - **SLA: a lost `sla_db` is not detected.** Unlike Tracking, SLA monitoring starts on an emptied
   database; its consumer continues from its position, so the history is not read again.
+- **Notification: no correction after a resolved incident.** `sla.breached` is notified once; a
+  later resolution publishes no event (ADR-0018 S3), so the recipient is never told that the breach
+  was resolved. Sent notifications are never changed (ADR-0019).
+- **Notification: the whole history on the first start.** The consumer `notification` reads the
+  whole stream (`DeliverPolicy All`), so its first start sends a notification for every delivery
+  and breach in the history. Acceptable for a simulation; a real service would skip old events.
+- **Notification: a log line can be lost.** Sending is the `SENT` row plus a log line written after
+  the commit. A crash between the two loses the line, not the notification; a redelivery never
+  writes it twice.
+- **Notification: pending for ever without a registration.** A notification of a shipment that is
+  never registered stays `PENDING_RECIPIENT`; only `GET /metrics` (`pendingRecipient`) shows it.
 - **One machine, local credentials.** Passwords come from `.env`, not a secret store, and are
   visible to anyone who can inspect the containers.
 - **The two modes share ports**, so the system in compose and `pnpm dev:*` cannot run side by
@@ -284,6 +306,7 @@ The rules are the same for every consumer and are decided in
 - [docs/scan-ingestion-api.md](docs/scan-ingestion-api.md) – Scan Ingestion Service HTTP contract
 - [docs/tracking-api.md](docs/tracking-api.md) – Tracking Service HTTP contract
 - [docs/sla-api.md](docs/sla-api.md) – SLA Monitoring Service HTTP contract
+- [docs/notification-api.md](docs/notification-api.md) – Notification Service HTTP contract
 - [RUNBOOK.md](RUNBOOK.md) – operational procedures
 - [docs/adr/README.md](docs/adr/README.md) – architecture decision records
 - [docs/tracking-projection.md](docs/tracking-projection.md) – tracking projection rules

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { runDemo, type DemoOptions } from './demo.js'
+import { checkShipment, runDemo, type DemoOptions } from './demo.js'
 import { fakeClock, startStub, type Stub, type StubOptions } from './test-stub.js'
 
 let stub: Stub | undefined
@@ -13,7 +13,7 @@ async function demo(stubOptions: Partial<StubOptions> = {}, overrides: Partial<D
   stub = await startStub({ now: clock.now, ...stubOptions })
   const lines: string[] = []
   const code = await runDemo({
-    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url, sla: stub.url },
+    urls: { shipment: stub.url, scanIngestion: stub.url, tracking: stub.url, sla: stub.url, notification: stub.url },
     clock,
     out: (line) => lines.push(line),
     retry: { maxAttempts: 3, baseDelayMs: 100 },
@@ -33,12 +33,13 @@ async function demo(stubOptions: Partial<StubOptions> = {}, overrides: Partial<D
 const count = (text: string, needle: string) => text.split(needle).length - 1
 
 describe('runDemo', () => {
-  it('waits for readiness and for Tracking and SLA, then reports ✓ for every shipment and exits 0', async () => {
+  it('waits for readiness and for Tracking, SLA and Notification, then reports ✓ for every shipment and exits 0', async () => {
     const { code, text, stub } = await demo({ notReadyTimes: 2, trackingLag: 3 })
     expect(code).toBe(0)
-    // Readiness was polled until it answered 200, for all four services.
-    expect(stub.requests.filter((r) => r.path === '/health/ready').length).toBe(2 + 4)
+    // Readiness was polled until it answered 200, for all five services.
+    expect(stub.requests.filter((r) => r.path === '/health/ready').length).toBe(2 + 5)
     expect(text).toContain('✓ SLA Monitoring ready')
+    expect(text).toContain('✓ Notification ready')
     // Tracking answered 404 first and was polled again, not read once after a fixed sleep.
     const firstShipment = stub.requests.find((r) => r.path.startsWith('/tracking/'))!.path
     expect(stub.requests.filter((r) => r.path === firstShipment).length).toBeGreaterThan(3)
@@ -55,6 +56,10 @@ describe('runDemo', () => {
     expect(count(text, '✓ SLA BREACHED')).toBe(1)
     expect(count(text, '✓ SLA reason NOT_DELIVERED_IN_TIME')).toBe(1)
     expect(count(text, '✓ SLA RESOLVED')).toBe(1)
+    // AC-02 and AC-08: one notification of each expected type, sent; the resolved breach keeps its notification.
+    expect(count(text, '✓ notifications DELIVERED, each SENT once (got DELIVERED SENT)')).toBe(7)
+    expect(count(text, '✓ notifications SLA_BREACHED, each SENT once (got SLA_BREACHED SENT)')).toBe(1)
+    expect(count(text, '✓ notifications SLA_BREACHED + DELIVERED, each SENT once (got SLA_BREACHED SENT, DELIVERED SENT)')).toBe(1)
     expect(text).not.toContain('✗')
     expect(text).toContain('✓ all 9 shipments as expected')
     // sla-resolved waited for BREACHED, then sent its delivery 5 s before the effective deadline.
@@ -87,6 +92,16 @@ describe('runDemo', () => {
     expect(text).not.toContain('✗ timeout')
   })
 
+  it('a missing or extra notification fails the check, and the demo waits for it until the timeout', async () => {
+    const { code, text, stub } = await demo({ ignoreScanTypes: ['DELIVERED'] })
+    expect(code).toBe(1)
+    expect(count(text, '✗ notifications DELIVERED, each SENT once (got none)')).toBe(7)
+    expect(text).toContain('✗ notifications SLA_BREACHED + DELIVERED, each SENT once (got SLA_BREACHED SENT)')
+    // Polled again and again, not read once.
+    const first = stub.requests.find((r) => r.path.startsWith('/notifications/'))!.path
+    expect(stub.requests.filter((r) => r.path === first).length).toBeGreaterThan(3)
+  })
+
   it('a scan that is not accepted makes the demo fail', async () => {
     const { code, text } = await demo({ scanResponses: [400] })
     expect(code).toBe(1)
@@ -109,5 +124,46 @@ describe('runDemo', () => {
     expect(text).toContain('✗ SLA BREACHED (got PENDING)')
     expect(text).toContain('✗ SLA RESOLVED (got PENDING)')
     expect(count(text, '✓ SLA MET')).toBe(7)
+  })
+})
+
+describe('checkShipment: notifications', () => {
+  const shipment = {
+    scenario: 'sla-resolved',
+    key: 'sla-resolved-1',
+    shipmentId: 'x',
+    trackingNumber: 'PF-1',
+    registeredAt: 0,
+    anchor: 0,
+    expected: {
+      status: 'DELIVERED' as const,
+      historyEntries: 2,
+      afterDeliveryAnomalies: 0,
+      sla: 'RESOLVED' as const,
+      notifications: ['SLA_BREACHED', 'DELIVERED'] as const,
+    },
+  }
+  const notificationCheck = (notifications: { type: string; status: string }[] | undefined) =>
+    checkShipment(shipment, { trackingStatus: 200, history: [], notifications }).at(-1)!
+
+  it('passes with exactly one SENT notification of each expected type, in any order', () => {
+    expect(notificationCheck([{ type: 'DELIVERED', status: 'SENT' }, { type: 'SLA_BREACHED', status: 'SENT' }]).ok).toBe(true)
+  })
+
+  it.each([
+    ['one is missing', [{ type: 'SLA_BREACHED', status: 'SENT' }]],
+    ['one is still pending', [{ type: 'SLA_BREACHED', status: 'SENT' }, { type: 'DELIVERED', status: 'PENDING_RECIPIENT' }]],
+    ['one type twice', [{ type: 'SLA_BREACHED', status: 'SENT' }, { type: 'SLA_BREACHED', status: 'SENT' }]],
+    [
+      'an extra one',
+      [
+        { type: 'SLA_BREACHED', status: 'SENT' },
+        { type: 'DELIVERED', status: 'SENT' },
+        { type: 'DELIVERED', status: 'SENT' },
+      ],
+    ],
+    ['no answer', undefined],
+  ])('fails when %s', (_name, notifications) => {
+    expect(notificationCheck(notifications).ok).toBe(false)
   })
 })

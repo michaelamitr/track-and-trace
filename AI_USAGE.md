@@ -26,6 +26,7 @@ This log records how AI was used, where it was wrong, and how I verified its out
 | Consumer failure handling (retries, quarantine, query time limits, shutdown, `@tt/lifecycle`, `RUNBOOK.md`) | Wrote the tests, the implementation and drafts of ADR-0015 and the RUNBOOK; found gaps in my first rules (unlimited `max_deliver`, raw bytes in the quarantine) | Decided the rules: which errors are transient, the retry delays, quarantine of invalid messages instead of dropping them, `GET /quarantine`, the 8-second shutdown; reviewed the diffs; tested AC-10 by hand |
 | Tracking rebuild (event replay), `GET /metrics` | Wrote the tests, the implementation and drafts of ADR-0017 | Decided the rebuild procedure, the lock, clearing the quarantine, the comparison and the API behaviour during a rebuild; reviewed the diffs |
 | SLA Monitoring Service, `@tt/outbox` | Wrote the tests, the implementation and drafts of ADR-0018 and `docs/sla-api.md` | Decided state-only storage, the scheduler gate (no check while the consumer is behind), no event on resolution, the shared outbox, time handling for tests and the demo, processing the whole history; reviewed the diffs |
+| Notification Service | Wrote the tests, the implementation and drafts of ADR-0019 and `docs/notification-api.md` | Decided one notification per shipment and type, waiting for the recipient, processing the whole history and the 404 rule; reviewed the diffs |
 
 ## Cases where AI was wrong or incomplete
 
@@ -159,6 +160,7 @@ This log records how AI was used, where it was wrong, and how I verified its out
   consumer lag in every response, did not hold up: lag is per consumer, not per shipment, and is
   almost never 0. I chose to expose it as an operational metric in `GET /metrics` (assignment 15.2).
 - **Startup check for a lost database** ([ADR-0017 amendment](docs/adr/0017-tracking-rebuild-by-event-replay.md)) – came from my question whether a rebuild could start automatically, which showed that Tracking would run silently without its history after losing its database. AI's first proposal compared stream sequences, which could raise a false alarm for a filtered consumer; after I asked to verify it, it was changed to the count of acked deliveries, and a test confirmed that messages outside the filter do not change that count.
+- **404 for an unknown shipment in GET /notifications** ([ADR-0019](docs/adr/0019-notification-service.md)) – AI recommended 200 with an empty list; I chose 404, because an empty list cannot tell a mistyped shipmentId from a shipment without notifications. The final rule: 404 when the service knows nothing about the shipment, an empty list when it knows the shipment but has no notification yet.
 
 ## How I verify AI output
 
